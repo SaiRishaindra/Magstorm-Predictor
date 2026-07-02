@@ -1,0 +1,8 @@
+Average rank across +1h/+3h/+6h (1 = best)
+
+Weighted Ensemble           avg rank 1.33
+Stratified+Weighted (new)   avg rank 1.67
+Single LSTM                 avg rank 3.00
+Stratified Ensemble         avg rank 4.00
+
+Best overall model: Weighted Ensemble

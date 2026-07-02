@@ -1,0 +1,5 @@
+model,+1h_MAE,+1h_RMSE,+1h_StormMAE,+3h_MAE,+3h_RMSE,+3h_StormMAE,+6h_MAE,+6h_RMSE,+6h_StormMAE
+Stratified+Weighted (new),2.6,4.14,6.92,5.34,8.34,13.36,7.02,11.52,17.19
+Single LSTM,2.87,4.72,8.66,5.42,8.51,13.53,7.03,11.48,16.5
+Stratified Ensemble,3.14,5.37,10.54,6.18,9.93,17.45,7.98,13.01,19.94
+Weighted Ensemble,2.65,4.29,7.65,5.3,8.29,12.72,6.96,11.42,16.12

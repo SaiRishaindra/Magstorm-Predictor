@@ -1,0 +1,25 @@
+venv/
+
+# Raw dataset — 184MB, too large for GitHub
+data/omni2_all_years.dat.txt
+data/SN_m_tot_V2.0.txt
+
+# Generated images
+data/*.png
+
+# Cached storm data / generated outputs — regenerated on demand
+data/storms/*.csv
+results/*.mp4
+reports/*.docx
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Environment
+.env
+*.env
