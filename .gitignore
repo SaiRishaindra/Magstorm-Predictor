@@ -1,4 +1,5 @@
 venv/
+.claude/settings.local.json
 
 # Raw dataset — 184MB, too large for GitHub
 data/omni2_all_years.dat.txt
@@ -11,6 +12,9 @@ data/*.png
 data/storms/*.csv
 results/*.mp4
 reports/*.docx
+records/*.json
+data/cme_catalog_labeled.csv
+data/goes_flares_1996_2016.csv
 
 # Python cache
 __pycache__/

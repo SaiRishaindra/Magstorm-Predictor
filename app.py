@@ -1,5 +1,6 @@
 import json
 import math
+import pickle
 import time
 import warnings
 from collections import OrderedDict
@@ -66,11 +67,29 @@ HORIZONS = [1, 3, 6]
 DISPLAY_HOURS = 48
 TRACK_PAD_HOURS = LOOKBACK + max(HORIZONS)
 
-NOAA_IMF    = 'https://services.swpc.noaa.gov/products/solar-wind/mag-7-day.json'
-NOAA_PLASMA = 'https://services.swpc.noaa.gov/products/solar-wind/plasma-7-day.json'
+NOAA_SOLAR_WIND = 'https://services.swpc.noaa.gov/products/geospace/propagated-solar-wind.json'
+# NOAA's old mag-7-day.json / plasma-7-day.json (split IMF/plasma feeds, index-based
+# columns) were retired without notice — this combined, named-column feed replaced
+# them (~7 days of 1-min L1 solar wind data, both IMF and plasma in one file).
 NOAA_DST    = 'https://services.swpc.noaa.gov/json/geospace/geospace_dst_7_day.json'
 # Real-time estimated Kp (1-min cadence, 0-9 scale — matches model training scale)
 NOAA_KP     = 'https://services.swpc.noaa.gov/json/planetary_k_index_1m.json'
+# 3-hourly Kp, ~7 days of history — needed for CME preconditioning features
+# (the 1-min feed above only covers a few recent hours)
+NOAA_KP_3H  = 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json'
+
+# ── CME multi-day outlook (LASCO catalog + trained arrival/severity model) ────
+# CACTus is a fully automated real-time CME detector (~2-3h latency) — used
+# live instead of CDAW's manually-reviewed "definitive" catalog (the one the
+# model was trained on), which lags by months and is useless for a live feed.
+CACTUS_LATEST_URL  = 'https://www.sidc.be/cactus/out/latestCMEs.html'
+CME_AU_KM           = 1.496e8
+CME_CANDIDATE_DAYS  = 5     # ignore CMEs older than this — outside the trained transit window
+CME_PRECOND_HOURS   = 48    # matches training: Dst/Kp state in the 48h before the CME
+CME_CLUSTER_HOURS   = 72    # matches training: count of other halo/partial-halo CMEs in the preceding 72h
+CME_FLARE_WINDOW_BEFORE_H = 2   # matches training: flare search window around the CME's onset
+CME_FLARE_WINDOW_AFTER_H  = 1
+NOAA_XRAY_FLARES   = 'https://services.swpc.noaa.gov/json/goes/primary/xray-flares-7-day.json'
 
 # ── Historical storm definitions ──────────────────────────────────────────────
 STORMS = OrderedDict([
@@ -195,21 +214,18 @@ def fetch_json(url, retries=5, max_bytes=5 * 1024 * 1024):
             else:
                 raise RuntimeError(f'Failed to fetch {url}: {e}')
 
-def parse_imf(data):
-    rows = [r for r in data[1:] if r[0] is not None]
-    df = pd.DataFrame(rows, columns=['time_tag','bx','By','Bz','lon','lat','Bt'])
+def parse_solar_wind(data):
+    """Parses NOAA's combined propagated-solar-wind.json (replaces the old
+    split mag-7-day.json / plasma-7-day.json feeds). Named columns, not
+    index-based, so this doesn't rely on positional guesses like the old feed did."""
+    header, rows = data[0], [r for r in data[1:] if r[0] is not None]
+    df = pd.DataFrame(rows, columns=header)
     df['time'] = pd.to_datetime(df['time_tag'], utc=True)
-    df = df.set_index('time')[['Bz','Bt','By']].astype(float)
+    df = df.set_index('time')[['bz', 'bt', 'by', 'speed', 'density']].astype(float)
+    df = df.rename(columns={'bz': 'Bz', 'bt': 'Bt', 'by': 'By'})
     df['Bz'] = df['Bz'].clip(-150, 150)
     df['Bt'] = df['Bt'].clip(0, 150)
     df['By'] = df['By'].clip(-150, 150)
-    return df.resample('1h').mean()
-
-def parse_plasma(data):
-    rows = [r for r in data[1:] if r[0] is not None]
-    df = pd.DataFrame(rows, columns=['time_tag','density','speed','temperature'])
-    df['time'] = pd.to_datetime(df['time_tag'], utc=True)
-    df = df.set_index('time')[['speed','density']].astype(float)
     df['speed']    = df['speed'].clip(200, 2000)
     df['density']  = df['density'].clip(0, 200)
     df['pressure'] = (1.67e-6 * df['density'] * df['speed'] ** 2).clip(0, 100)
@@ -232,6 +248,233 @@ def parse_kp(data):
     df = df.set_index('time')[['estimated_kp']].rename(columns={'estimated_kp': 'Kp'}).astype(float)
     df['Kp'] = df['Kp'].clip(0, 9)
     return df.resample('1h').mean()
+
+# ── CME multi-day outlook ───────────────────────────────────────────────────
+def _cme_to_float(s):
+    s = s.strip().rstrip('*')
+    if s in ('', '----', '------', '-------', '------.', '--------'):
+        return np.nan
+    try:
+        return float(s)
+    except ValueError:
+        return np.nan
+
+def parse_cactus_catalog(html_text: str) -> pd.DataFrame:
+    """Parse CACTus's real-time CME list (latestCMEs.html).
+
+    CACTus measures different quantities than the CDAW catalog the model was
+    trained on (median/min/max velocity instead of linear/initial/final/20R
+    fit speeds, no acceleration, a different halo-width convention) — this
+    maps CACTus fields onto the CDAW-shaped feature set as a documented
+    approximation:
+      linear_speed  <- v (median velocity)
+      speed_initial <- minv, speed_final <- maxv, speed_20r <- v
+      accel         <- (maxv - minv) / dt0  (rough proxy, not a true fit)
+      width, mpa    <- da, pa directly (same physical quantities)
+      is_halo       <- da >= 270 (CACTus's own 'IV' halo tier)
+      is_partial_halo <- 90 <= da < 270 ('II'/'III' tiers)
+    """
+    import re
+    stripped = re.sub(r'<[^>]+>', '', html_text)
+    records = []
+    for line in stripped.splitlines():
+        m = re.match(
+            r'^\s*\d+\|(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|'
+            r'\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|',
+            line,
+        )
+        if not m:
+            continue
+        t0_s, dt0_s, pa_s, da_s, v_s, dv_s, minv_s, maxv_s = m.groups()
+        try:
+            dt = pd.Timestamp(t0_s.replace('/', '-'), tz='UTC')
+        except Exception:
+            continue
+        dt0, da, v, minv, maxv = float(dt0_s), float(da_s), float(v_s), float(minv_s), float(maxv_s)
+        records.append({
+            'time': dt,
+            'is_halo': da >= 270,
+            'is_partial_halo': 90 <= da < 270,
+            'width': da,
+            'linear_speed': v,
+            'speed_initial': minv,
+            'speed_final': maxv,
+            'speed_20r': v,
+            'accel': (maxv - minv) / dt0 if dt0 > 0 else 0.0,
+            'mpa': float(pa_s),
+        })
+    return pd.DataFrame(records).set_index('time').sort_index()
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_cme_catalog() -> pd.DataFrame:
+    r = requests.get(CACTUS_LATEST_URL, timeout=30)
+    r.raise_for_status()
+    return parse_cactus_catalog(r.text)
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_cme_precond_data():
+    """Longer-history Dst + Kp, just for CME preconditioning features
+    (independent of the live dashboard's own 48h display window)."""
+    raw_dst = fetch_json(NOAA_DST)
+    raw_kp = fetch_json(NOAA_KP_3H)
+    dst = parse_dst(raw_dst)['Dst']
+    kp_df = pd.DataFrame(raw_kp)
+    kp_df['time'] = pd.to_datetime(kp_df['time_tag'], utc=True)
+    kp = kp_df.set_index('time')['Kp'].astype(float).sort_index()
+    return dst, kp
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_goes_flares() -> pd.Series:
+    """Recent GOES X-ray flare peak flux (W/m^2), indexed by peak time.
+    Only used when the X-ray flare feature is enabled — a small, real but
+    modest improvement to severity estimates (see docs/CME_OUTLOOK.md)."""
+    raw = fetch_json(NOAA_XRAY_FLARES)
+    df = pd.DataFrame(raw)
+    df['time'] = pd.to_datetime(df['max_time'], utc=True)
+    return df.set_index('time')['max_xrlong'].astype(float).sort_index()
+
+@st.cache_resource(show_spinner=False)
+def load_cme_model(use_xray: bool = False):
+    filename = 'cme_model_xray.pkl' if use_xray else 'cme_model.pkl'
+    with open(DATA / filename, 'rb') as f:
+        return pickle.load(f)
+
+def compute_cme_outlook(now_ts: pd.Timestamp, use_xray: bool = False):
+    """Returns the single most relevant pending CME outlook (dict) or None.
+
+    A CME is "pending" if its predicted arrival window hasn't fully passed
+    yet and it's within CME_CANDIDATE_DAYS of now (older than that is outside
+    the transit-time range the model was trained/validated on).
+
+    use_xray toggles between two trained models: the base one (kinematics +
+    preconditioning + clustering) and one that also uses GOES X-ray flare
+    association. The flare version gave a small real improvement to severity
+    estimates only (no change to storm probability) — see docs/CME_OUTLOOK.md.
+    """
+    cme = fetch_cme_catalog()
+    dst, kp = fetch_cme_precond_data()
+    model = load_cme_model(use_xray)
+    flares = fetch_goes_flares() if use_xray else None
+
+    candidate_cutoff = now_ts - pd.Timedelta(days=CME_CANDIDATE_DAYS)
+    candidates = cme[(cme.index >= candidate_cutoff) & (cme.index <= now_ts) &
+                      (cme['is_halo'] | cme['is_partial_halo'])].copy()
+    if len(candidates) == 0:
+        return None
+
+    dst_times, dst_vals = dst.index, dst.values
+    kp_times, kp_vals = kp.index, kp.values
+    all_event_times = cme.index.values.astype('datetime64[ns]')
+
+    rows = []
+    for t0, row in candidates.iterrows():
+        speed = row['linear_speed']
+        if pd.isna(speed) or speed <= 0:
+            continue
+        transit_estimate_h = (CME_AU_KM / speed) / 3600
+
+        lo = dst_times.searchsorted(t0 - pd.Timedelta(hours=CME_PRECOND_HOURS))
+        hi = dst_times.searchsorted(t0)
+        precond_dst_mean = np.nanmean(dst_vals[lo:hi]) if hi > lo else np.nan
+        precond_dst_min = np.nanmin(dst_vals[lo:hi]) if hi > lo else np.nan
+        klo = kp_times.searchsorted(t0 - pd.Timedelta(hours=CME_PRECOND_HOURS))
+        khi = kp_times.searchsorted(t0)
+        precond_kp_mean = np.nanmean(kp_vals[klo:khi]) if khi > klo else np.nan
+
+        t0_np = np.datetime64(t0.tz_convert('UTC').tz_localize(None))
+        clo = np.searchsorted(all_event_times, t0_np - np.timedelta64(CME_CLUSTER_HOURS, 'h'))
+        chi = np.searchsorted(all_event_times, t0_np)
+        cluster_count_72h = chi - clo
+        hours_since_prior = ((t0_np - all_event_times[chi - 1]) / np.timedelta64(1, 'h')) if chi > 0 else 9999.0
+
+        if flares is not None:
+            flo = flares.index.searchsorted(t0 - pd.Timedelta(hours=CME_FLARE_WINDOW_BEFORE_H))
+            fhi = flares.index.searchsorted(t0 + pd.Timedelta(hours=CME_FLARE_WINDOW_AFTER_H))
+            flare_flux = float(flares.values[flo:fhi].max()) if fhi > flo else 0.0
+            flare_data_available = 1.0
+        else:
+            flare_flux, flare_data_available = 0.0, 0.0
+
+        feat = {
+            'linear_speed': speed, 'speed_initial': row['speed_initial'],
+            'speed_final': row['speed_final'], 'speed_20r': row['speed_20r'],
+            'accel': row['accel'], 'width': row['width'], 'mpa': row['mpa'],
+            'transit_estimate_h': transit_estimate_h,
+            'is_halo': float(row['is_halo']), 'is_partial_halo': float(row['is_partial_halo']),
+            'precond_dst_mean': precond_dst_mean, 'precond_dst_min': precond_dst_min,
+            'precond_kp_mean': precond_kp_mean,
+            'cluster_count_72h': cluster_count_72h,
+            'hours_since_prior_halo': min(hours_since_prior, 9999.0),
+            'flare_flux': flare_flux, 'flare_data_available': flare_data_available,
+        }
+        rows.append((t0, feat))
+
+    if not rows:
+        return None
+
+    X = pd.DataFrame([f for _, f in rows], columns=model['features'])
+    if X.isna().any(axis=None):
+        X = X.fillna(X.mean(numeric_only=True))
+
+    proba = model['classifier'].predict_proba(X)[:, 1]
+    arrival_h = model['reg_arrival'].predict(X)
+    severity = model['reg_severity'].predict(X)
+
+    results = []
+    for (t0, _), p, ah, sv in zip(rows, proba, arrival_h, severity):
+        arrival_time = t0 + pd.Timedelta(hours=float(ah))
+        mae_h = model['metrics']['arrival_mae_h']
+        window_end = arrival_time + pd.Timedelta(hours=mae_h)
+        if window_end < now_ts:
+            continue  # predicted window already passed — stale, don't show
+        results.append({
+            'cme_time': t0, 'probability': float(p), 'arrival_time': arrival_time,
+            'arrival_mae_h': mae_h, 'severity_dst': float(sv),
+        })
+
+    if not results:
+        return None
+    return max(results, key=lambda r: r['probability'])
+
+RECORDS_DIR = Path('records')
+
+def _serialize_outlook(outlook):
+    if not outlook:
+        return None
+    return {
+        'cme_time': outlook['cme_time'].isoformat(),
+        'probability': outlook['probability'],
+        'arrival_time': outlook['arrival_time'].isoformat(),
+        'arrival_mae_h': outlook['arrival_mae_h'],
+        'severity_dst': outlook['severity_dst'],
+    }
+
+def append_cme_record_entry(now_ts: pd.Timestamp):
+    """Appends a timestamped entry to records/{YYYY-MM-DD}.json — one growing
+    log per day (not overwritten), with BOTH model variants computed side by
+    side (base vs X-ray) regardless of the sidebar toggle, so predictions can
+    be compared against each other now and against what actually happened later."""
+    RECORDS_DIR.mkdir(exist_ok=True)
+    today = now_ts.strftime('%Y-%m-%d')
+    path = RECORDS_DIR / f'{today}.json'
+
+    outlook_base = compute_cme_outlook(now_ts, use_xray=False)
+    outlook_xray = compute_cme_outlook(now_ts, use_xray=True)
+    flares = fetch_goes_flares()
+
+    entry = {
+        'timestamp': datetime.now(timezone.utc).isoformat(),
+        'base': _serialize_outlook(outlook_base),
+        'xray': _serialize_outlook(outlook_xray),
+        'xray_flares': [{'time': t.isoformat(), 'flux': float(v)} for t, v in flares.items()],
+    }
+
+    if path.exists():
+        day_log = json.loads(path.read_text())
+    else:
+        day_log = {'date': today, 'entries': []}
+    day_log['entries'].append(entry)
+    path.write_text(json.dumps(day_log, indent=2))
 
 def engineer_features(df):
     d = df.copy()
@@ -465,11 +708,10 @@ def fetch_live_data():
     """
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=4) as ex:
-        f_imf    = ex.submit(fetch_json, NOAA_IMF)
-        f_plasma = ex.submit(fetch_json, NOAA_PLASMA)
+        f_sw     = ex.submit(fetch_json, NOAA_SOLAR_WIND)
         f_dst    = ex.submit(fetch_json, NOAA_DST)
         f_kp     = ex.submit(fetch_json, NOAA_KP)
-        raw_imf, raw_plasma, raw_dst = f_imf.result(), f_plasma.result(), f_dst.result()
+        raw_sw, raw_dst = f_sw.result(), f_dst.result()
         # Kp is best-effort — fall back to 0 if the endpoint fails
         try:
             raw_kp = f_kp.result()
@@ -478,16 +720,19 @@ def fetch_live_data():
             raw_kp = None
             df_kp  = None
 
-    df_imf    = parse_imf(raw_imf)
-    df_plasma = parse_plasma(raw_plasma)
+    df_sw     = parse_solar_wind(raw_sw)
     df_dst    = parse_dst(raw_dst)
 
-    # True last-updated timestamps, read straight off the raw (pre-resample) feeds
+    # True last-updated timestamps, read straight off the raw (pre-resample) feeds.
+    # Bz/By/Bt and speed/density now come from the same combined feed, so
+    # last_mag_time/last_plasma_time are identical — kept as two keys since the
+    # staleness banner below reads both (min of the two), harmless either way.
+    last_sw_time = pd.to_datetime(raw_sw[-1][0], utc=True)
     meta = {
         'last_dst_time':    pd.to_datetime(raw_dst[-1]['time_tag'], utc=True),
         'last_dst_value':   float(raw_dst[-1]['dst']),
-        'last_mag_time':    pd.to_datetime(raw_imf[-1][0], utc=True),
-        'last_plasma_time': pd.to_datetime(raw_plasma[-1][0], utc=True),
+        'last_mag_time':    last_sw_time,
+        'last_plasma_time': last_sw_time,
         'last_kp_time':     pd.to_datetime(raw_kp[-1]['time_tag'], utc=True) if raw_kp else None,
         'fetched_at':       pd.Timestamp.now(tz='UTC'),
     }
@@ -495,7 +740,7 @@ def fetch_live_data():
     cutoff = df_dst.index[-1] - pd.Timedelta(hours=DISPLAY_HOURS + TRACK_PAD_HOURS)
     df_dst = df_dst[df_dst.index >= cutoff]
 
-    df = df_dst.join(df_imf, how='left').join(df_plasma, how='left')
+    df = df_dst.join(df_sw, how='left')
 
     if df_kp is not None:
         df = df.join(df_kp, how='left')
@@ -503,7 +748,12 @@ def fetch_live_data():
     else:
         df['Kp'] = 0.0   # fallback: quiet-baseline (imperfect but safe)
 
-    df = df.ffill(limit=6).dropna()
+    # If the solar-wind feed (Bz/speed/density/pressure) stalls, keep carrying
+    # the last known reading forward indefinitely rather than freezing "now"
+    # a few hours after the outage started — the staleness warning banner
+    # (built from `meta` above) is what tells the user this is happening, so
+    # it's safe to just keep going with the latest available reading here.
+    df = df.ffill().dropna()
     return engineer_features(df), meta
 
 def run_prediction(model, scaler_X, scaler_y, df):
@@ -1128,6 +1378,18 @@ with st.sidebar:
         st.info('Run **`model_a.ipynb`** to enable early warning.', icon='ℹ️')
 
     st.divider()
+    st.header('CME Outlook')
+    USE_XRAY_CME = st.toggle(
+        'Include X-ray flare data',
+        value=False,
+        help=(
+            'Adds GOES X-ray flare association as a model feature. Tested improvement is small and '
+            'severity-only (~42.0 → 40.9 nT MAE, no change to storm-probability accuracy) — '
+            'off by default. See docs/CME_OUTLOOK.md for the full evaluation.'
+        ),
+    )
+
+    st.divider()
     st.caption('NOAA SWPC · NASA OMNI2 · LSTM · PyTorch')
 
 MODEL_LABEL = {
@@ -1276,6 +1538,41 @@ with tab_live:
     ]
     prob_line = ' &nbsp;·&nbsp; '.join(f'+{h}h: <b>{p:.0f}%</b>' for h, p in zip(HORIZONS, prob_dst))
 
+    # Multi-day CME outlook — separate model, separate data source (LASCO
+    # coronagraph catalog), folded into the same banner rather than a new one.
+    try:
+        cme_outlook = compute_cme_outlook(now_time, use_xray=USE_XRAY_CME)
+    except Exception:
+        cme_outlook = None
+
+    try:
+        append_cme_record_entry(now_time)
+    except Exception:
+        pass  # record-keeping is best-effort — never break the dashboard over a disk/serialization issue
+
+    if cme_outlook:
+        co = cme_outlook
+        co_label, co_color = storm_label(co['severity_dst'])
+        cme_line = (
+            f'<div style="font-size:13px;color:#a78bfa;margin-top:4px;">'
+            f'🛰️ CME outlook: detected <b>{co["cme_time"].strftime("%b %d, %H:%M UTC")}</b> '
+            f'&nbsp;|&nbsp; likely arrival <b>{co["arrival_time"].strftime("%b %d, %H:%M UTC")}</b> '
+            f'(±{co["arrival_mae_h"]:.0f}h) &nbsp;|&nbsp; '
+            f'<b>{co["probability"]*100:.0f}%</b> chance of storm (vs ~25% average for this CME type) '
+            f'&nbsp;|&nbsp; if it hits: est. <b style="color:{co_color};">{co["severity_dst"]:+.0f} nT</b> '
+            f'({co_label})'
+            f'<div style="font-size:11px;color:#6b7280;">Based on automated real-time CME detection '
+            f'(CACTus) — coarser than the offline-validated numbers; treat as directional, not precise. '
+            f'{"Includes X-ray flare data." if USE_XRAY_CME else "X-ray flare data not included."}</div>'
+            f'</div>'
+        )
+    else:
+        cme_line = (
+            '<div style="font-size:13px;color:#6b7280;margin-top:4px;">'
+            '🛰️ CME outlook: no Earth-directed CME currently pending arrival'
+            '</div>'
+        )
+
     if worst_dst <= -200:
         alert_icon, alert_title = '🚨', 'EXTREME STORM ALERT'
     elif worst_dst <= -100:
@@ -1302,6 +1599,7 @@ with tab_live:
             f'(Dst ≤ {STORM_THRESHOLD:.0f} nT)'
             f'</div>'
             f'<div style="font-size:13px;color:#8b949e;margin-top:4px;">P(storm): {prob_line}</div>'
+            f'{cme_line}'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -1313,6 +1611,7 @@ with tab_live:
             '<span style="color:#8b949e;font-size:14px;margin-left:12px;">'
             'No storm forecast in the next 6 hours.</span>'
             f'<div style="font-size:13px;color:#8b949e;margin-top:6px;">P(storm): {prob_line}</div>'
+            f'{cme_line}'
             '</div>',
             unsafe_allow_html=True,
         )
