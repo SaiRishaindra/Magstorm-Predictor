@@ -15,6 +15,9 @@ reports/*.docx
 records/*.json
 data/cme_catalog_labeled.csv
 data/goes_flares_1996_2016.csv
+data/main_phase_events_labeled.csv
+data/main_phase_events_with_tec.csv
+data/ionex_cache/
 
 # Python cache
 __pycache__/

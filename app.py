@@ -91,6 +91,17 @@ CME_FLARE_WINDOW_BEFORE_H = 2   # matches training: flare search window around t
 CME_FLARE_WINDOW_AFTER_H  = 1
 NOAA_XRAY_FLARES   = 'https://services.swpc.noaa.gov/json/goes/primary/xray-flares-7-day.json'
 
+# ── Main-phase model (storm main-phase onset detected -> predict intensity/duration) ──
+# Onset = a FRESH downward crossing into storm: Dst drops to <= threshold having
+# been quiet just before. This (unlike an earlier "+Dst jump" definition) does NOT
+# fire on recovery-phase bounces, and correctly anchors on the true main-phase start.
+NOAA_F107            = 'https://services.swpc.noaa.gov/json/f107_cm_flux.json'
+MP_ONSET_DST_THRESHOLD = -30.0  # Dst crossing this (downward) marks a main-phase onset
+MP_PRE_QUIET_MAX_DST   = -20.0  # must have peaked at least this quiet in the prior window
+MP_PRE_QUIET_H         = 6      # look-back window for the "was it quiet before?" test
+MP_ONSET_LOOKBACK_H  = 72       # how far back in the live window to look for a recent onset
+MP_PRECOND_HOURS     = 48       # matches training: Dst/Kp state in the 48h before onset
+
 # ── Historical storm definitions ──────────────────────────────────────────────
 STORMS = OrderedDict([
     ('May 2024 — Carrington-class (Dst ≈ −412 nT)', {
@@ -449,24 +460,59 @@ def _serialize_outlook(outlook):
         'severity_dst': outlook['severity_dst'],
     }
 
-def append_cme_record_entry(now_ts: pd.Timestamp):
+def _serialize_main_phase(mp):
+    if not mp:
+        return None
+    return {
+        'onset_time': mp['onset_time'].isoformat(),
+        'onset_dst': mp['onset_dst'],
+        'onset_drop_rate': mp['onset_drop_rate'],
+        'p_strong': mp['p_strong'],
+        'group': mp['group'],
+        'intensity_dst': mp['intensity_dst'],
+        'duration_h': mp['duration_h'],
+        'peak_time': mp['peak_time'].isoformat(),
+        'hours_since_onset': mp['hours_since_onset'],
+        'peak_passed': mp['peak_passed'],
+        'resolved_from_data': mp['resolved_from_data'],
+        'predicted_intensity_dst': mp['predicted_intensity_dst'],
+        'predicted_peak_time': mp['predicted_peak_time'].isoformat(),
+    }
+
+def append_record_entry(now_ts: pd.Timestamp, df: pd.DataFrame):
     """Appends a timestamped entry to records/{YYYY-MM-DD}.json — one growing
-    log per day (not overwritten), with BOTH model variants computed side by
-    side (base vs X-ray) regardless of the sidebar toggle, so predictions can
-    be compared against each other now and against what actually happened later."""
+    log per day (not overwritten). Only writes an entry when there's actually
+    something to record: a pending CME outlook, or an active main-phase storm.
+    Quiet reruns with nothing happening are skipped entirely, so the records
+    folder doesn't fill up with "nothing happening" noise — once a CME or a
+    storm's main phase IS active, every rerun logs it (both CME model variants
+    side by side, and the main-phase prediction as it tracks toward its peak),
+    so predictions can be compared against each other now and against what
+    actually happened later."""
+    outlook_base = compute_cme_outlook(now_ts, use_xray=False)
+    outlook_xray = compute_cme_outlook(now_ts, use_xray=True)
+    try:
+        main_phase = compute_main_phase_outlook(df)
+    except Exception:
+        main_phase = None
+
+    if outlook_base is None and outlook_xray is None and main_phase is None:
+        return  # nothing occurring right now — skip logging
+
+    flares_serialized = []
+    if outlook_base is not None or outlook_xray is not None:
+        flares_serialized = [{'time': t.isoformat(), 'flux': float(v)} for t, v in fetch_goes_flares().items()]
+
     RECORDS_DIR.mkdir(exist_ok=True)
     today = now_ts.strftime('%Y-%m-%d')
     path = RECORDS_DIR / f'{today}.json'
-
-    outlook_base = compute_cme_outlook(now_ts, use_xray=False)
-    outlook_xray = compute_cme_outlook(now_ts, use_xray=True)
-    flares = fetch_goes_flares()
 
     entry = {
         'timestamp': datetime.now(timezone.utc).isoformat(),
         'base': _serialize_outlook(outlook_base),
         'xray': _serialize_outlook(outlook_xray),
-        'xray_flares': [{'time': t.isoformat(), 'flux': float(v)} for t, v in flares.items()],
+        'xray_flares': flares_serialized,
+        'main_phase': _serialize_main_phase(main_phase),
     }
 
     if path.exists():
@@ -475,6 +521,128 @@ def append_cme_record_entry(now_ts: pd.Timestamp):
         day_log = {'date': today, 'entries': []}
     day_log['entries'].append(entry)
     path.write_text(json.dumps(day_log, indent=2))
+
+# ── Main-phase model ────────────────────────────────────────────────────────
+@st.cache_resource(show_spinner=False)
+def load_main_phase_model():
+    with open(DATA / 'main_phase_model.pkl', 'rb') as f:
+        return pickle.load(f)
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_f107_now() -> float:
+    """Latest 10.7cm solar radio flux (sfu). Slow-changing, so a 1h cache and
+    single latest value is plenty for the main-phase feature."""
+    raw = fetch_json(NOAA_F107)
+    return float(raw[0]['flux'])
+
+def compute_main_phase_outlook(df: pd.DataFrame):
+    """If a storm main-phase onset happened recently in the live window, predict
+    what the main phase will do: severity group, intensity (Dst minimum), and
+    duration (hours to that minimum). Returns a dict or None.
+
+    Onset = a FRESH downward crossing into storm — Dst drops to <= threshold
+    having been quiet just before. This deliberately does NOT fire on
+    recovery-phase bounces (where Dst climbs back up mid-storm), which an
+    earlier "+Dst jump" definition wrongly treated as new onsets.
+
+    df is the engineered live frame from fetch_live_data (hourly, has dDst_dt,
+    dp_dt, Bz, By, speed, density, Dst, Kp). AE has no clean live feed and f10.7
+    is fetched separately; any feature without a live value falls back to the
+    model's stored training median."""
+    model = load_main_phase_model()
+    now_ts = df.index[-1]
+
+    recent = df[df.index >= now_ts - pd.Timedelta(hours=MP_ONSET_LOOKBACK_H)]
+    rv, rt = recent['Dst'].values, recent.index
+    onset_time = None
+    for i in range(MP_PRE_QUIET_H, len(rv)):
+        if np.isnan(rv[i]) or np.isnan(rv[i - 1]):
+            continue
+        crossed_in = rv[i] <= MP_ONSET_DST_THRESHOLD and rv[i - 1] > MP_ONSET_DST_THRESHOLD
+        was_quiet = np.nanmax(rv[i - MP_PRE_QUIET_H:i]) >= MP_PRE_QUIET_MAX_DST
+        if crossed_in and was_quiet:
+            onset_time = rt[i]      # keep scanning -> ends on the most recent onset
+    if onset_time is None:
+        return None
+    onset = df.loc[onset_time]
+
+    pre = df[(df.index >= onset_time - pd.Timedelta(hours=MP_PRECOND_HOURS)) & (df.index < onset_time)]
+    med = model['feature_medians']
+    try:
+        f107 = fetch_f107_now()
+    except Exception:
+        f107 = med['onset_f107']
+
+    feat = {
+        'onset_dst': float(onset['Dst']),
+        'onset_drop_rate': float(onset['dDst_dt']),
+        'onset_pressure_jump': float(onset['dp_dt']),
+        'onset_speed': float(onset['speed']),
+        'onset_bz': float(onset['Bz']),
+        'onset_by': float(onset['By']),
+        'onset_density': float(onset['density']),
+        'onset_ae': med['onset_ae'],   # no clean live AE feed -> stored training median
+        'onset_f107': f107,
+        'onset_kp': float(onset['Kp']),
+        'precond_dst_mean': float(pre['Dst'].mean()) if len(pre) else med['precond_dst_mean'],
+        'precond_dst_min': float(pre['Dst'].min()) if len(pre) else med['precond_dst_min'],
+        'precond_kp_mean': float(pre['Kp'].mean()) if len(pre) else med['precond_kp_mean'],
+    }
+    X = pd.DataFrame([{c: feat.get(c, med[c]) for c in model['features']}], columns=model['features'])
+    X = X.fillna(pd.Series(med))
+
+    p_strong = float(model['classifier'].predict_proba(X)[:, 1][0])
+    group = 'strong_plus' if p_strong >= 0.5 else 'minor_moderate'
+    reg = model['regressors'][group]
+    predicted_duration_h = float(reg['duration'].predict(X)[0])
+
+    # The model's raw onset-time prediction — what it called from pre-storm /
+    # onset-moment data alone. Kept UNMODIFIED so it can be shown and logged
+    # against the actual outcome (this is the "what we calculated beforehand").
+    model_intensity = float(reg['intensity'].predict(X)[0])
+    predicted_peak_time = onset_time + pd.Timedelta(hours=predicted_duration_h)
+    hours_since_onset = (now_ts - onset_time).total_seconds() / 3600
+
+    # Guardrail for the LIVE best-estimate only: the storm is already at least as
+    # deep as the lowest Dst observed since onset, so the figure we display while
+    # it's still ongoing can never be shallower than that. The raw prediction
+    # above is deliberately left out of this clamp.
+    observed = df.loc[(df.index >= onset_time) & (df.index <= now_ts), 'Dst']
+    observed_min = float(observed.min())
+    observed_min_time = observed.idxmin()
+    best_estimate_intensity = min(model_intensity, observed_min)
+
+    # If the real observed Dst has already bottomed out and started recovering,
+    # trust that over the one-shot forecast rather than keep asserting a future
+    # peak the live data already contradicts.
+    RECOVERY_MARGIN_NT = 10.0   # how far Dst must climb off its low to count as "recovering"
+    RECOVERY_MIN_AGE_H = 2      # the low must be at least this old, so a blip isn't mistaken for a peak
+    current_dst = float(df['Dst'].iloc[-1])
+    min_age_h = (now_ts - observed_min_time).total_seconds() / 3600
+    already_recovering = (current_dst >= observed_min + RECOVERY_MARGIN_NT) and (min_age_h >= RECOVERY_MIN_AGE_H)
+
+    if already_recovering:
+        intensity, peak_time, duration_h = observed_min, observed_min_time, (observed_min_time - onset_time).total_seconds() / 3600
+    else:
+        intensity, peak_time, duration_h = best_estimate_intensity, predicted_peak_time, predicted_duration_h
+
+    return {
+        'onset_time': onset_time,
+        'onset_dst': feat['onset_dst'],
+        'onset_drop_rate': feat['onset_drop_rate'],
+        'p_strong': p_strong,
+        'group': group,
+        'intensity_dst': intensity,
+        'duration_h': duration_h,
+        'peak_time': peak_time,
+        'hours_since_onset': hours_since_onset,
+        'peak_passed': already_recovering or now_ts >= predicted_peak_time,
+        'resolved_from_data': already_recovering,
+        'predicted_intensity_dst': model_intensity,
+        'predicted_peak_time': predicted_peak_time,
+        'intensity_mae': model['metrics']['intensity_mae_nt'],
+        'duration_mae': model['metrics']['duration_mae_h'],
+    }
 
 def engineer_features(df):
     d = df.copy()
@@ -1332,7 +1500,13 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ── App title ──────────────────────────────────────────────────────────────────
-st.title('🛰 Geomagnetic Storm Predictor')
+st.markdown(
+    '<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:2px;">'
+    '<span style="font-size:30px;font-weight:800;color:#e6edf3;">🛰 Geomagnetic Storm Predictor</span>'
+    '<span style="font-size:13px;color:#8b949e;">live NOAA/DSCOVR solar-wind nowcast · CME outlook · main-phase intensity</span>'
+    '</div>',
+    unsafe_allow_html=True,
+)
 
 # ── Sidebar — model selector ───────────────────────────────────────────────────
 with st.sidebar:
@@ -1546,7 +1720,7 @@ with tab_live:
         cme_outlook = None
 
     try:
-        append_cme_record_entry(now_time)
+        append_record_entry(now_time, df)
     except Exception:
         pass  # record-keeping is best-effort — never break the dashboard over a disk/serialization issue
 
@@ -1572,6 +1746,52 @@ with tab_live:
             '🛰️ CME outlook: no Earth-directed CME currently pending arrival'
             '</div>'
         )
+
+    # Main-phase outlook — only appears once an initial-phase shock has actually
+    # been detected in the live data (separate model, docs/MAIN_PHASE.md).
+    try:
+        mp = compute_main_phase_outlook(df)
+    except Exception:
+        mp = None
+
+    if mp:
+        mp_label, mp_color = storm_label(mp['intensity_dst'])
+        if mp['resolved_from_data']:
+            # Observed Dst already bottomed out and is recovering — trust that
+            # over the original one-shot prediction rather than keep asserting
+            # a future peak the live data has already contradicted. Still show
+            # what the model had originally called at onset, for comparison.
+            miss = abs(mp['intensity_dst'] - mp['predicted_intensity_dst'])
+            timing = (f'peaked <b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> (observed) — now recovering'
+                      f'<div style="font-size:12px;color:#8b949e;margin-top:2px;">'
+                      f'onset-time prediction: <b>{mp["predicted_intensity_dst"]:+.0f} nT</b> '
+                      f'by {mp["predicted_peak_time"].strftime("%b %d, %H:%M UTC")} '
+                      f'&nbsp;→&nbsp; observed <b>{mp["intensity_dst"]:+.0f} nT</b> '
+                      f'<span style="color:#6b7280;">(off by {miss:.0f} nT vs ±{mp["intensity_mae"]:.0f} typical)</span>'
+                      f'</div>')
+            verb, value_note = 'peaked at', ''
+        elif mp['peak_passed']:
+            timing = f'predicted peak (<b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b>) likely already passed'
+            verb, value_note = 'expected', f' (±{mp["intensity_mae"]:.0f})'
+        else:
+            hrs_to_peak = (mp['peak_time'] - now_time).total_seconds() / 3600
+            timing = (f'peak in ~<b>{hrs_to_peak:.0f}h</b> '
+                      f'(<b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> ±{mp["duration_mae"]:.0f}h)')
+            verb, value_note = 'expected', f' (±{mp["intensity_mae"]:.0f})'
+        mp_line = (
+            f'<div style="font-size:13px;color:#f59e0b;margin-top:4px;">'
+            f'🌩️ Main-phase outlook: storm onset detected <b>{mp["onset_time"].strftime("%b %d, %H:%M UTC")}</b> '
+            f'(Dst {mp["onset_dst"]:+.0f} nT, {mp["onset_drop_rate"]:+.0f} nT/h) &nbsp;|&nbsp; '
+            f'{verb} <b style="color:{mp_color};">{mp_label}</b> peak '
+            f'<b style="color:{mp_color};">{mp["intensity_dst"]:+.0f} nT</b>{value_note} '
+            f'&nbsp;|&nbsp; {timing}'
+            f'<div style="font-size:11px;color:#6b7280;">Fires once a storm main phase begins — predicts how deep/long '
+            f'it will get. AE imputed (no live feed).'
+            f'{" Peak value shown is observed (actual); the model\'s original onset-time prediction is shown alongside it for comparison." if mp["resolved_from_data"] else ""}</div>'
+            f'</div>'
+        )
+    else:
+        mp_line = ''
 
     if worst_dst <= -200:
         alert_icon, alert_title = '🚨', 'EXTREME STORM ALERT'
@@ -1600,6 +1820,7 @@ with tab_live:
             f'</div>'
             f'<div style="font-size:13px;color:#8b949e;margin-top:4px;">P(storm): {prob_line}</div>'
             f'{cme_line}'
+            f'{mp_line}'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -1612,6 +1833,7 @@ with tab_live:
             'No storm forecast in the next 6 hours.</span>'
             f'<div style="font-size:13px;color:#8b949e;margin-top:6px;">P(storm): {prob_line}</div>'
             f'{cme_line}'
+            f'{mp_line}'
             '</div>',
             unsafe_allow_html=True,
         )
@@ -1903,8 +2125,6 @@ with tab_replay:
 
     st.divider()
 
-    st.divider()
-
     # ── Metrics at cursor ─────────────────────────────────────────────────────
     row         = pred_df.iloc[step]
     cur_dst     = float(storm_display['Dst'].iloc[step])
@@ -1974,14 +2194,15 @@ with tab_replay:
         try:
             maes = compute_storm_replay_mae(storm_display, pred_df)
             am1, am2, am3 = st.columns(3)
-            am1.metric('+1h MAE (this storm)', f'{maes["+1h"]:.1f} nT',
-                       help='Typical test-set +1h MAE: 2.8 nT')
-            am2.metric('+3h MAE (this storm)', f'{maes["+3h"]:.1f} nT',
-                       help='Typical test-set +3h MAE: 5.4 nT')
-            am3.metric('+6h MAE (this storm)', f'{maes["+6h"]:.1f} nT',
-                       help='Typical test-set +6h MAE: 7.0 nT')
+            for col_m, h in zip([am1, am2, am3], ['+1h', '+3h', '+6h']):
+                typ = ACCURACY_ACTIVE.get(h, ACCURACY_ENSEMBLE_DEFAULT.get(h, {})).get('MAE')
+                col_m.metric(
+                    f'{h} MAE (this storm)', f'{maes[h]:.1f} nT',
+                    help=(f'Typical test-set {h} MAE for {_caption_model}: {typ} nT'
+                          if typ is not None else None),
+                )
             st.caption(
-                'Storm MAE is computed across the full replay window. '
+                f'Storm MAE is computed across the full replay window for the **{_caption_model}** model. '
                 'It tends to be higher than the overall test-set MAE because '
                 'extreme storms are harder to predict precisely.'
             )
