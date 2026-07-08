@@ -101,6 +101,9 @@ MP_PRE_QUIET_MAX_DST   = -20.0  # must have peaked at least this quiet in the pr
 MP_PRE_QUIET_H         = 6      # look-back window for the "was it quiet before?" test
 MP_ONSET_LOOKBACK_H  = 72       # how far back in the live window to look for a recent onset
 MP_PRECOND_HOURS     = 48       # matches training: Dst/Kp state in the 48h before onset
+MP_FIRST_H           = 3        # matches training: post-onset window for Bz-persistence features
+MP_ARCHIVE_GRACE_H   = 6        # how long to keep showing "recovering" after resolution before the
+                                 # banner drops it entirely and it's archive-only (see Archive tab)
 
 # ── Historical storm definitions ──────────────────────────────────────────────
 STORMS = OrderedDict([
@@ -148,16 +151,20 @@ STORMS = OrderedDict([
 
 # OMNI2 column indices (0-based). See format doc:
 # https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni/omni2.text
+# NOTE: previously By/Bz/Kp/density pointed at the wrong columns (read Bx GSE/GSM,
+# By GSE, AE-index, and flow-latitude-angle respectively) -- verified word-by-word
+# against the NASA format doc and corrected here. Same bug already fixed in
+# main_phase.ipynb; this was the last remaining place it lived (docs/MAIN_PHASE.md).
 OMNI_COLS = {
     'year': 0, 'doy': 1, 'hour': 2,
-    'Bt': 9, 'By': 12, 'Bz': 13,
-    'speed': 24, 'density': 26, 'pressure': 28,
-    'Dst': 40, 'Kp': 41,
+    'Bt': 9, 'By': 15, 'Bz': 16,   # By/Bz GSM
+    'speed': 24, 'density': 23, 'pressure': 28,
+    'Dst': 40, 'Kp': 38,
 }
 OMNI_FILL = {
     'Bz': 999.9, 'Bt': 999.9, 'By': 999.9,
     'speed': 9999.0, 'density': 999.9, 'pressure': 99.99,
-    'Dst': 99999.0, 'Kp': 999.0,
+    'Dst': 99999.0, 'Kp': 99,
 }
 
 # ── Model ─────────────────────────────────────────────────────────────────────
@@ -189,6 +196,29 @@ def storm_label(dst: float):
         return 'Intense', '#f87171'
     else:  # dst <= -200
         return 'Extreme', '#ef4444'
+
+# Empirical Dst -> Kp lookup (Tier 1.6) — computed once from the full NASA OMNI2 hourly
+# archive (1963-2026, 556,104 hourly Dst/Kp pairs), not a formula. Kp is a 3-hourly *global*
+# index while Dst is *hourly* and reflects the equatorial ring current specifically, so the
+# mapping is a real distribution, not a 1:1 function — reported as median + 10-90th percentile
+# range rather than a single point value.
+KP_BY_DST_BAND = [
+    # (dst_upper_exclusive, dst_lower_inclusive, median_kp, p10_kp, p90_kp)
+    (1e9,   -30,  1.7, 0.3, 3.3),
+    (-30,   -50,  3.3, 1.7, 4.7),
+    (-50,  -100,  4.3, 2.3, 6.0),
+    (-100, -200,  6.0, 4.0, 7.7),
+    (-200, -1e9,  8.0, 6.7, 8.7),
+]
+
+def expected_kp(dst: float):
+    """Returns (median_kp, p10_kp, p90_kp) for the empirical Kp distribution observed
+    at this Dst level, from OMNI2 1963-2026. Not a formula — Kp/Dst are different
+    physical indices, so this is a statistical companion, not a conversion."""
+    for hi, lo, med, p10, p90 in KP_BY_DST_BAND:
+        if lo < dst <= hi:
+            return med, p10, p90
+    return KP_BY_DST_BAND[-1][2:]  # deepest band as fallback for anything more extreme
 
 def storm_probability(pred_dst: float, rmse: float, threshold: float = STORM_THRESHOLD) -> float:
     """Probability (%) that the true Dst at this horizon is <= threshold.
@@ -350,18 +380,12 @@ def load_cme_model(use_xray: bool = False):
     with open(DATA / filename, 'rb') as f:
         return pickle.load(f)
 
-def compute_cme_outlook(now_ts: pd.Timestamp, use_xray: bool = False):
-    """Returns the single most relevant pending CME outlook (dict) or None.
-
-    A CME is "pending" if its predicted arrival window hasn't fully passed
-    yet and it's within CME_CANDIDATE_DAYS of now (older than that is outside
-    the transit-time range the model was trained/validated on).
-
-    use_xray toggles between two trained models: the base one (kinematics +
-    preconditioning + clustering) and one that also uses GOES X-ray flare
-    association. The flare version gave a small real improvement to severity
-    estimates only (no change to storm probability) — see docs/CME_OUTLOOK.md.
-    """
+def _score_cme_candidates(now_ts: pd.Timestamp, use_xray: bool = False):
+    """Scores every halo/partial-halo CME from the last CME_CANDIDATE_DAYS
+    (not just the single best one) — shared by compute_cme_outlook (banner,
+    picks the top candidate) and compute_cme_watchlist (full list + archiving).
+    Each result includes 'window_end' (arrival_time + arrival_mae_h) so callers
+    can split pending vs. already-passed themselves."""
     cme = fetch_cme_catalog()
     dst, kp = fetch_cme_precond_data()
     model = load_cme_model(use_xray)
@@ -371,7 +395,7 @@ def compute_cme_outlook(now_ts: pd.Timestamp, use_xray: bool = False):
     candidates = cme[(cme.index >= candidate_cutoff) & (cme.index <= now_ts) &
                       (cme['is_halo'] | cme['is_partial_halo'])].copy()
     if len(candidates) == 0:
-        return None
+        return []
 
     dst_times, dst_vals = dst.index, dst.values
     kp_times, kp_vals = kp.index, kp.values
@@ -421,7 +445,7 @@ def compute_cme_outlook(now_ts: pd.Timestamp, use_xray: bool = False):
         rows.append((t0, feat))
 
     if not rows:
-        return None
+        return []
 
     X = pd.DataFrame([f for _, f in rows], columns=model['features'])
     if X.isna().any(axis=None):
@@ -436,18 +460,88 @@ def compute_cme_outlook(now_ts: pd.Timestamp, use_xray: bool = False):
         arrival_time = t0 + pd.Timedelta(hours=float(ah))
         mae_h = model['metrics']['arrival_mae_h']
         window_end = arrival_time + pd.Timedelta(hours=mae_h)
-        if window_end < now_ts:
-            continue  # predicted window already passed — stale, don't show
         results.append({
             'cme_time': t0, 'probability': float(p), 'arrival_time': arrival_time,
-            'arrival_mae_h': mae_h, 'severity_dst': float(sv),
+            'arrival_mae_h': mae_h, 'severity_dst': float(sv), 'window_end': window_end,
         })
+    return results
 
-    if not results:
+def compute_cme_outlook(now_ts: pd.Timestamp, use_xray: bool = False):
+    """Returns the single most relevant pending CME outlook (dict) or None —
+    used by the Storm Alert Banner. "Pending" = predicted arrival window
+    hasn't fully passed yet. use_xray toggles between two trained models: the
+    base one (kinematics + preconditioning + clustering) and one that also
+    uses GOES X-ray flare association — see docs/CME_OUTLOOK.md."""
+    pending = [r for r in _score_cme_candidates(now_ts, use_xray) if r['window_end'] >= now_ts]
+    if not pending:
         return None
-    return max(results, key=lambda r: r['probability'])
+    return max(pending, key=lambda r: r['probability'])
+
+def compute_cme_watchlist(now_ts: pd.Timestamp, use_xray: bool = False):
+    """Returns (pending, newly_expired) — ALL scored halo/partial-halo CME
+    candidates from the last CME_CANDIDATE_DAYS, split by whether their
+    predicted arrival window has passed. Used by the CME Watch tab (shows
+    `pending`, sorted soonest-arrival-first) and by archive_resolved_events
+    (archives `expired` once, then they drop off future watchlists since
+    they age out of the CME_CANDIDATE_DAYS catalog window)."""
+    all_scored = _score_cme_candidates(now_ts, use_xray)
+    pending = sorted((r for r in all_scored if r['window_end'] >= now_ts), key=lambda r: r['arrival_time'])
+    expired = [r for r in all_scored if r['window_end'] < now_ts]
+    return pending, expired
 
 RECORDS_DIR = Path('records')
+ARCHIVE_PATH = DATA / 'archive.json'
+
+def load_archive() -> dict:
+    if ARCHIVE_PATH.exists():
+        return json.loads(ARCHIVE_PATH.read_text())
+    return {'storms': [], 'cmes': []}
+
+def archive_resolved_events(mp, expired_cmes):
+    """Best-effort, idempotent (keyed by onset_time / cme_time): archives a
+    storm once its main phase has resolved from observed data (peaked and
+    recovering), and archives CME candidates once their predicted arrival
+    window has passed — so the live banner/watchlist can drop them while a
+    browsable record remains in the Archive tab."""
+    archive = load_archive()
+    existing_storms = {s['onset_time'] for s in archive['storms']}
+    existing_cmes = {c['cme_time'] for c in archive['cmes']}
+    changed = False
+
+    if mp and mp['resolved_from_data']:
+        key = mp['onset_time'].isoformat()
+        if key not in existing_storms:
+            archive['storms'].append({
+                'onset_time': key,
+                'onset_dst': mp['onset_dst'],
+                'onset_drop_rate': mp['onset_drop_rate'],
+                'group': mp['group'],
+                'intensity_dst': mp['intensity_dst'],
+                'peak_time': mp['peak_time'].isoformat(),
+                'duration_h': mp['duration_h'],
+                'predicted_intensity_dst': mp['predicted_intensity_dst'],
+                'predicted_peak_time': mp['predicted_peak_time'].isoformat(),
+                'recovery_time': mp['recovery']['recovery_time'].isoformat() if mp.get('recovery') else None,
+                'archived_at': datetime.now(timezone.utc).isoformat(),
+            })
+            changed = True
+
+    for c in expired_cmes:
+        key = c['cme_time'].isoformat()
+        if key not in existing_cmes:
+            archive['cmes'].append({
+                'cme_time': key,
+                'probability': c['probability'],
+                'arrival_time': c['arrival_time'].isoformat(),
+                'arrival_mae_h': c['arrival_mae_h'],
+                'severity_dst': c['severity_dst'],
+                'archived_at': datetime.now(timezone.utc).isoformat(),
+            })
+            changed = True
+
+    if changed:
+        ARCHIVE_PATH.parent.mkdir(exist_ok=True)
+        ARCHIVE_PATH.write_text(json.dumps(archive, indent=2))
 
 def _serialize_outlook(outlook):
     if not outlook:
@@ -524,6 +618,11 @@ def append_record_entry(now_ts: pd.Timestamp, df: pd.DataFrame):
 
 # ── Main-phase model ────────────────────────────────────────────────────────
 @st.cache_resource(show_spinner=False)
+def load_recovery_model():
+    with open(DATA / 'recovery_model.pkl', 'rb') as f:
+        return pickle.load(f)
+
+@st.cache_resource(show_spinner=False)
 def load_main_phase_model():
     with open(DATA / 'main_phase_model.pkl', 'rb') as f:
         return pickle.load(f)
@@ -573,6 +672,19 @@ def compute_main_phase_outlook(df: pd.DataFrame):
     except Exception:
         f107 = med['onset_f107']
 
+    # Post-onset Bz-persistence window (t0+1h, t0+1h+MP_FIRST_H] -- only available once
+    # that much time has actually passed since onset; falls back to the training median
+    # for a storm that just started (same reasoning as the AE fallback below).
+    fh = df[(df.index >= onset_time + pd.Timedelta(hours=1)) & (df.index < onset_time + pd.Timedelta(hours=1 + MP_FIRST_H))]
+    if len(fh):
+        ey_south = (-fh['speed'] * fh['Bz'].clip(upper=0) / 1000)
+        fh_mean_ey, fh_integrated_ey, fh_min_bz = float(ey_south.mean()), float(ey_south.sum()), float(fh['Bz'].min())
+    else:
+        fh_mean_ey, fh_integrated_ey, fh_min_bz = med['fh_mean_ey'], med['fh_integrated_ey'], med['fh_min_bz']
+
+    onset_clock_rad = np.arctan2(onset['By'], onset['Bz'])
+    onset_newell = (max(onset['speed'], 0) ** (4/3)) * (max(onset['Bt'], 0) ** (2/3)) * (abs(np.sin(onset_clock_rad / 2)) ** (8/3))
+
     feat = {
         'onset_dst': float(onset['Dst']),
         'onset_drop_rate': float(onset['dDst_dt']),
@@ -584,15 +696,22 @@ def compute_main_phase_outlook(df: pd.DataFrame):
         'onset_ae': med['onset_ae'],   # no clean live AE feed -> stored training median
         'onset_f107': f107,
         'onset_kp': float(onset['Kp']),
+        'onset_bt': float(onset['Bt']),
+        'onset_newell': float(onset_newell),
         'precond_dst_mean': float(pre['Dst'].mean()) if len(pre) else med['precond_dst_mean'],
         'precond_dst_min': float(pre['Dst'].min()) if len(pre) else med['precond_dst_min'],
         'precond_kp_mean': float(pre['Kp'].mean()) if len(pre) else med['precond_kp_mean'],
+        'precond_ae_max': med['precond_ae_max'],  # no clean live AE feed -> stored training median
+        'fh_mean_ey': fh_mean_ey, 'fh_integrated_ey': fh_integrated_ey, 'fh_min_bz': fh_min_bz,
     }
     X = pd.DataFrame([{c: feat.get(c, med[c]) for c in model['features']}], columns=model['features'])
     X = X.fillna(pd.Series(med))
 
-    p_strong = float(model['classifier'].predict_proba(X)[:, 1][0])
-    group = 'strong_plus' if p_strong >= 0.5 else 'minor_moderate'
+    # 3-way severity classifier: minor_moderate (G1/G2), strong (G3), severe_extreme (G4/G5)
+    proba = model['classifier'].predict_proba(X)[0]
+    classes = list(model['classifier'].classes_)
+    group = classes[int(np.argmax(proba))]
+    p_strong = float(1.0 - proba[classes.index('minor_moderate')])  # P(at least G3) — kept for the banner/records
     reg = model['regressors'][group]
     predicted_duration_h = float(reg['duration'].predict(X)[0])
 
@@ -626,6 +745,35 @@ def compute_main_phase_outlook(df: pd.DataFrame):
     else:
         intensity, peak_time, duration_h = best_estimate_intensity, predicted_peak_time, predicted_duration_h
 
+    # Recovery estimate — only meaningful once the storm has actually peaked (observed,
+    # not predicted). Uses a separate model (data/recovery_model.pkl, Tier 1.5) trained
+    # on peak-time state: how long from peak until Dst climbs back to quiet (>= -20 nT).
+    recovery_eta = None
+    if already_recovering:
+        try:
+            rmodel = load_recovery_model()
+            rmed = rmodel['feature_medians']
+            rpost = df[(df.index >= peak_time + pd.Timedelta(hours=1)) & (df.index < peak_time + pd.Timedelta(hours=4))]
+            rfeat = {
+                'peak_dst': intensity,
+                'duration_to_peak_h': duration_h,
+                'onset_kp': feat['onset_kp'],
+                'onset_f107': feat['onset_f107'],
+                'onset_ae': feat['onset_ae'],
+                'post_peak_bz_mean': float(rpost['Bz'].mean()) if len(rpost) else rmed['post_peak_bz_mean'],
+                'post_peak_speed_mean': float(rpost['speed'].mean()) if len(rpost) else rmed['post_peak_speed_mean'],
+                'severity_code': {'minor_moderate': 0, 'strong': 1, 'severe_extreme': 2}[group],
+            }
+            rX = pd.DataFrame([{c: rfeat.get(c, rmed[c]) for c in rmodel['features']}], columns=rmodel['features'])
+            recovery_h = float(rmodel['regressor'].predict(rX)[0])
+            recovery_eta = {
+                'recovery_h': recovery_h,
+                'recovery_time': peak_time + pd.Timedelta(hours=recovery_h),
+                'recovery_mae_h': rmodel['metrics']['recovery_mae_h'],
+            }
+        except Exception:
+            recovery_eta = None  # best-effort -- never break the banner over this
+
     return {
         'onset_time': onset_time,
         'onset_dst': feat['onset_dst'],
@@ -642,6 +790,7 @@ def compute_main_phase_outlook(df: pd.DataFrame):
         'predicted_peak_time': predicted_peak_time,
         'intensity_mae': model['metrics']['intensity_mae_nt'],
         'duration_mae': model['metrics']['duration_mae_h'],
+        'recovery': recovery_eta,
     }
 
 def engineer_features(df):
@@ -776,6 +925,51 @@ class WeightedEnsemble:
         return np.array([float(preds[j] @ self.meta_weights[j]) for j in range(preds.shape[0])])
 
 
+# ── Stratified + Weighted ensemble (regime-routed, LSTM+Transformer+TCN per regime) ──
+class StratifiedWeightedEnsemble:
+    REGIMES    = ['quiet', 'moderate', 'intense']
+    ARCH_CLS   = {'LSTM': StormLSTM, 'Transformer': TransformerModel, 'TCN': TCNModel}
+
+    def __init__(self, input_size, device='cpu'):
+        self.device = device
+        self.models = {r: {a: cls(input_size).to(device) for a, cls in self.ARCH_CLS.items()}
+                        for r in self.REGIMES}
+        self.arch_names = list(self.ARCH_CLS.keys())
+        self.weights = {r: np.ones((len(HORIZONS), len(self.arch_names))) / len(self.arch_names)
+                        for r in self.REGIMES}
+
+    def get_regime(self, dst_val: float) -> str:
+        if dst_val <= MODERATE_THRESHOLD:
+            return 'intense'
+        if dst_val <= QUIET_THRESHOLD:
+            return 'moderate'
+        return 'quiet'
+
+    def load_checkpoint(self, ckpt):
+        for regime, archs in ckpt['model_states'].items():
+            for arch, sd in archs.items():
+                self.models[regime][arch].load_state_dict(sd)
+        self.weights = ckpt['weights']
+        self.arch_names = ckpt['arch_names']
+
+    def eval(self):
+        for regime_models in self.models.values():
+            for m in regime_models.values():
+                m.eval()
+        return self
+
+    def predict(self, x_tensor, current_dst: float):
+        """Returns SCALED-space prediction (matches scaler_y's target space)."""
+        regime = self.get_regime(current_dst)
+        preds = []
+        with torch.no_grad():
+            for a in self.arch_names:
+                preds.append(self.models[regime][a](x_tensor).cpu().numpy()[0])
+        preds = np.stack(preds, axis=1)          # (horizons, archs)
+        w = self.weights[regime]                  # (horizons, archs)
+        return np.array([float(preds[j] @ w[j]) for j in range(preds.shape[0])])
+
+
 # ── Model A ensemble (solar wind routing) ─────────────────────────────────────
 class EarlyWarnEnsemble:
     REGIMES = ['quiet', 'moderate', 'intense']
@@ -838,6 +1032,14 @@ def load_weighted_ensemble():
     we.load_checkpoint(ckpt)
     we.eval()
     return we, ckpt['scaler_X'], ckpt['scaler_y'], ckpt.get('accuracy', {})
+
+@st.cache_resource
+def load_stratified_weighted_ensemble():
+    ckpt = torch.load(DATA / 'stratified_weighted_ensemble.pt', map_location=DEVICE, weights_only=False)
+    swe  = StratifiedWeightedEnsemble(input_size=len(FEATURE_COLS), device=DEVICE)
+    swe.load_checkpoint(ckpt)
+    swe.eval()
+    return swe, ckpt['scaler_X'], ckpt['scaler_y'], ckpt.get('accuracy', {})
 
 @st.cache_resource
 def load_model_a():
@@ -945,6 +1147,13 @@ def run_ensemble_prediction(ensemble, scaler_X, scaler_y, df):
     current_dst = float(df['Dst'].iloc[-1])
     pred_scaled = ensemble.predict(X_t, current_dst).cpu().numpy()
     return scaler_y.inverse_transform(pred_scaled)[0]
+
+def run_stratified_weighted_prediction(swe, scaler_X, scaler_y, df):
+    window      = df[FEATURE_COLS].iloc[-LOOKBACK:].values
+    X_t         = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
+    current_dst = float(df['Dst'].iloc[-1])
+    pred_scaled = swe.predict(X_t, current_dst)
+    return scaler_y.inverse_transform(pred_scaled.reshape(1, -1))[0]
 
 
 def compute_forecast_track(df, predict_fn, lookback=LOOKBACK, horizons=HORIZONS):
@@ -1152,6 +1361,23 @@ def precompute_replay_weighted(_we, _scaler_X, _scaler_y, storm_name: str):
             continue
         X_t  = torch.FloatTensor(_scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
         pred = _scaler_y.inverse_transform(_we.predict(X_t).reshape(1, -1))[0]
+        records.append({'pred_1h': float(pred[0]), 'pred_3h': float(pred[1]), 'pred_6h': float(pred[2])})
+    storm_display = storm_full.iloc[LOOKBACK:].copy()
+    return storm_display, pd.DataFrame(records, index=storm_display.index)
+
+
+@st.cache_data(show_spinner='Running stratified+weighted ensemble across storm timeline...')
+def precompute_replay_stratified_weighted(_swe, _scaler_X, _scaler_y, storm_name: str):
+    storm_full = load_storm_window(storm_name)
+    records = []
+    for i in range(LOOKBACK, len(storm_full)):
+        window = storm_full[FEATURE_COLS].iloc[i - LOOKBACK:i].values
+        if np.any(np.isnan(window)):
+            records.append({'pred_1h': np.nan, 'pred_3h': np.nan, 'pred_6h': np.nan})
+            continue
+        X_t         = torch.FloatTensor(_scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
+        current_dst = float(storm_full['Dst'].iloc[i])
+        pred        = _scaler_y.inverse_transform(_swe.predict(X_t, current_dst).reshape(1, -1))[0]
         records.append({'pred_1h': float(pred[0]), 'pred_3h': float(pred[1]), 'pred_6h': float(pred[2])})
     storm_display = storm_full.iloc[LOOKBACK:].copy()
     return storm_display, pd.DataFrame(records, index=storm_display.index)
@@ -1513,12 +1739,15 @@ with st.sidebar:
     st.header('Model B — Short-term')
     ensemble_available  = (DATA / 'ensemble_model.pt').exists()
     weighted_available  = (DATA / 'weighted_ensemble.pt').exists()
+    strat_weighted_available = (DATA / 'stratified_weighted_ensemble.pt').exists()
 
     model_options = ['LSTM (Original)']
     if ensemble_available:
         model_options.append('Stratified Ensemble')
     if weighted_available:
         model_options.append('Weighted Ensemble (LSTM + Transformer + TCN)')
+    if strat_weighted_available:
+        model_options.append('Stratified + Weighted Ensemble')
 
     model_choice = st.radio(
         'Forecast model (+1h/+3h/+6h)',
@@ -1527,7 +1756,9 @@ with st.sidebar:
         help=(
             '**LSTM**: single 2-layer LSTM with attention.\n\n'
             '**Stratified Ensemble**: three LSTMs routed by Dst regime — better on intense storms.\n\n'
-            '**Weighted Ensemble**: LSTM + Transformer + TCN combined with learned per-horizon weights — best overall accuracy.'
+            '**Weighted Ensemble**: LSTM + Transformer + TCN combined with learned per-horizon weights — best overall accuracy.\n\n'
+            '**Stratified + Weighted Ensemble**: regime-routed (like Stratified) *and* each regime is itself an '
+            'LSTM+Transformer+TCN blend (like Weighted) — best +1h accuracy and best Storm MAE of all four variants.'
         ),
     )
 
@@ -1535,9 +1766,12 @@ with st.sidebar:
         st.info('Run **`ensemble_model.ipynb`** to unlock Stratified Ensemble.', icon='ℹ️')
     if not weighted_available:
         st.info('Run **`weighted_ensemble.ipynb`** to unlock Weighted Ensemble.', icon='ℹ️')
+    if not strat_weighted_available:
+        st.info('Run **`stratified_weighted_ensemble.ipynb`** to unlock Stratified + Weighted Ensemble.', icon='ℹ️')
 
     USE_ENSEMBLE  = (model_choice == 'Stratified Ensemble')
     USE_WEIGHTED  = (model_choice == 'Weighted Ensemble (LSTM + Transformer + TCN)')
+    USE_STRAT_WEIGHTED = (model_choice == 'Stratified + Weighted Ensemble')
 
     st.divider()
     st.header('Model A — Early Warning')
@@ -1570,7 +1804,9 @@ MODEL_LABEL = {
     True:  'Stratified Ensemble',
     False: 'LSTM (Original)',
 }
-if USE_WEIGHTED:
+if USE_STRAT_WEIGHTED:
+    _caption_model = 'Stratified + Weighted Ensemble'
+elif USE_WEIGHTED:
     _caption_model = 'Weighted Ensemble (LSTM + Transformer + TCN)'
 elif USE_ENSEMBLE:
     _caption_model = 'Stratified Ensemble'
@@ -1579,20 +1815,42 @@ else:
 st.caption(f'Live solar wind data from NOAA SWPC · **{_caption_model}** · Dst forecast at +1h, +3h, +6h')
 
 # ── Load model ────────────────────────────────────────────────────────────────
-weighted_model, ensemble_model, model = None, None, None
+weighted_model, ensemble_model, strat_weighted_model, model = None, None, None, None
 ACCURACY_ACTIVE = {}
 
-if USE_WEIGHTED:
+def _merge_accuracy(stored_acc: dict) -> dict:
+    """Merges a checkpoint's stored per-horizon accuracy over the hardcoded
+    defaults. Some checkpoints save the R² key as ASCII 'R2' instead of the
+    unicode 'R²' the display code reads — without normalising, the merge keeps
+    both keys and the stale default silently wins. Mirrors load_model()'s fix."""
+    if not stored_acc:
+        return ACCURACY_ENSEMBLE_DEFAULT
+    merged = {}
+    for k, v in stored_acc.items():
+        v = dict(v)
+        if 'R2' in v and 'R²' not in v:
+            v['R²'] = v.pop('R2')
+        merged[k] = {**ACCURACY_ENSEMBLE_DEFAULT.get(k, {}), **v}
+    return merged
+
+if USE_STRAT_WEIGHTED:
+    try:
+        strat_weighted_model, scaler_X, scaler_y, _acc = load_stratified_weighted_ensemble()
+        ACCURACY_ACTIVE = _merge_accuracy(_acc)
+    except FileNotFoundError:
+        st.error('`data/stratified_weighted_ensemble.pt` not found. Run `stratified_weighted_ensemble.ipynb` first.')
+        st.stop()
+elif USE_WEIGHTED:
     try:
         weighted_model, scaler_X, scaler_y, _acc = load_weighted_ensemble()
-        ACCURACY_ACTIVE = {k: {**ACCURACY_ENSEMBLE_DEFAULT.get(k, {}), **v} for k, v in _acc.items()} if _acc else ACCURACY_ENSEMBLE_DEFAULT
+        ACCURACY_ACTIVE = _merge_accuracy(_acc)
     except FileNotFoundError:
         st.error('`data/weighted_ensemble.pt` not found. Run `weighted_ensemble.ipynb` first.')
         st.stop()
 elif USE_ENSEMBLE:
     try:
         ensemble_model, scaler_X, scaler_y, _acc = load_ensemble_model()
-        ACCURACY_ACTIVE = {k: {**ACCURACY_ENSEMBLE_DEFAULT.get(k, {}), **v} for k, v in _acc.items()} if _acc else ACCURACY_ENSEMBLE_DEFAULT
+        ACCURACY_ACTIVE = _merge_accuracy(_acc)
     except FileNotFoundError:
         st.error('`data/ensemble_model.pt` not found. Run `ensemble_model.ipynb` first.')
         st.stop()
@@ -1614,7 +1872,9 @@ if USE_MODEL_A:
         USE_MODEL_A = False
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
-tab_live, tab_replay = st.tabs(['🔴 Live Dashboard', '⚡ Storm Replay'])
+tab_live, tab_replay, tab_cme_watch, tab_archive = st.tabs(
+    ['🔴 Live Dashboard', '⚡ Storm Replay', '🛰️ CME Watch', '📁 Archive']
+)
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 1 — LIVE DASHBOARD
@@ -1641,7 +1901,14 @@ with tab_live:
     display_cutoff = df.index[-1] - pd.Timedelta(hours=DISPLAY_HOURS)
     df_display = df[df.index >= display_cutoff]
 
-    if USE_WEIGHTED:
+    if USE_STRAT_WEIGHTED:
+        pred_dst = run_stratified_weighted_prediction(strat_weighted_model, scaler_X, scaler_y, df)
+
+        def _track_predict(window, current_dst):
+            X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
+            out = strat_weighted_model.predict(X_t, current_dst)
+            return scaler_y.inverse_transform(out.reshape(1, -1))[0]
+    elif USE_WEIGHTED:
         pred_dst = run_weighted_prediction(weighted_model, scaler_X, scaler_y, df)
 
         def _track_predict(window, current_dst):
@@ -1754,6 +2021,23 @@ with tab_live:
     except Exception:
         mp = None
 
+    try:
+        _, expired_cmes = compute_cme_watchlist(now_time, use_xray=USE_XRAY_CME)
+        archive_resolved_events(mp, expired_cmes)
+    except Exception:
+        pass  # archiving is best-effort — never break the dashboard over a disk/serialization issue
+
+    # Once a storm has resolved (peaked + observed recovery) it's now in the
+    # Archive tab — keep showing "recovering" for a short grace period on the
+    # live banner, then drop it from the banner entirely rather than let it
+    # linger for the full 72h onset-lookback window.
+    mp_recovered_stale = (
+        mp is not None and mp['resolved_from_data']
+        and (now_time - mp['peak_time']).total_seconds() / 3600 > MP_ARCHIVE_GRACE_H
+    )
+    if mp_recovered_stale:
+        mp = None
+
     if mp:
         mp_label, mp_color = storm_label(mp['intensity_dst'])
         if mp['resolved_from_data']:
@@ -1762,7 +2046,14 @@ with tab_live:
             # a future peak the live data has already contradicted. Still show
             # what the model had originally called at onset, for comparison.
             miss = abs(mp['intensity_dst'] - mp['predicted_intensity_dst'])
-            timing = (f'peaked <b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> (observed) — now recovering'
+            recovery_note = ''
+            if mp.get('recovery'):
+                rec = mp['recovery']
+                recovery_note = (
+                    f' &nbsp;|&nbsp; est. recovery to quiet <b>{rec["recovery_time"].strftime("%b %d, %H:%M UTC")}</b> '
+                    f'(±{rec["recovery_mae_h"]:.0f}h)'
+                )
+            timing = (f'peaked <b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> (observed) — now recovering{recovery_note}'
                       f'<div style="font-size:12px;color:#8b949e;margin-top:2px;">'
                       f'onset-time prediction: <b>{mp["predicted_intensity_dst"]:+.0f} nT</b> '
                       f'by {mp["predicted_peak_time"].strftime("%b %d, %H:%M UTC")} '
@@ -1878,7 +2169,14 @@ with tab_live:
     with c1:
         st.metric('Dst (now)', f'{true_dst_value:+.0f} nT',
                    help=f'Disturbance Storm Time index — observed {true_dst_time.strftime("%H:%M UTC")}')
-        st.markdown(f'<div class="storm-badge" style="background:{true_col}22;color:{true_col};border:1px solid {true_col}">{true_label}</div>', unsafe_allow_html=True)
+        _kp_med, _kp_p10, _kp_p90 = expected_kp(true_dst_value)
+        st.markdown(
+            f'<div class="storm-badge" style="background:{true_col}22;color:{true_col};border:1px solid {true_col}">{true_label}</div>'
+            f'<div style="font-size:12px;color:#8b949e;margin-top:4px;" '
+            f'title="Empirical Kp distribution at this Dst level, from OMNI2 1963-2026 (not a formula)">'
+            f'~Kp {_kp_med:.1f} <span style="color:#6b7280;">({_kp_p10:.1f}–{_kp_p90:.1f})</span></div>',
+            unsafe_allow_html=True,
+        )
 
     with c2:
         bz_now = float(df['Bz'].iloc[-1])
@@ -1907,11 +2205,15 @@ with tab_live:
 
     for col, h, dst, prob in zip([f1, f2, f3], HORIZONS, pred_dst, prob_dst):
         label, color = storm_label(dst)
+        kp_med, kp_p10, kp_p90 = expected_kp(dst)
         with col:
             st.metric(f'+{h}h', f'{dst:+.0f} nT')
             st.markdown(
                 f'<div class="storm-badge" style="background:{color}22;color:{color};border:1px solid {color}">'
-                f'{label}</div>',
+                f'{label}</div>'
+                f'<div style="font-size:12px;color:#8b949e;margin-top:4px;" '
+                f'title="Empirical Kp distribution at this Dst level, from OMNI2 1963-2026 (not a formula)">'
+                f'~Kp {kp_med:.1f} <span style="color:#6b7280;">({kp_p10:.1f}–{kp_p90:.1f})</span></div>',
                 unsafe_allow_html=True,
             )
             st.progress(min(max(prob / 100.0, 0.0), 1.0), text=f'P(storm, Dst ≤ {STORM_THRESHOLD:.0f} nT): {prob:.0f}%')
@@ -1964,7 +2266,7 @@ with tab_live:
             a3.metric('R²',        f'{m["R²"]:.3f}')
             a4.metric('Storm MAE', f'{m["Storm MAE"]} nT', help='MAE on Dst < -50 nT hours only')
 
-            if not USE_ENSEMBLE and not USE_WEIGHTED:
+            if not USE_ENSEMBLE and not USE_WEIGHTED and not USE_STRAT_WEIGHTED:
                 b1, b2, b3 = st.columns(3)
                 b1.metric('Precision', m['Precision'], help='Of storms predicted, how many were real')
                 b2.metric('Recall',    m['Recall'],    help='Of real storms, how many did we catch')
@@ -1983,11 +2285,15 @@ with tab_live:
 | **Extreme G4+** | < -200 nT | Widespread power outages, GPS failure, auroras at low latitudes |
 """)
 
-    _model_desc = {
-        True:  'Weighted Ensemble (LSTM + Transformer + TCN · learned per-horizon meta-weights)',
-        False: 'Stratified Ensemble (3 × LSTM, routed by Dst regime)' if USE_ENSEMBLE else '2-layer LSTM with attention',
-    }
-    st.caption(f'Model: {_model_desc[USE_WEIGHTED]} · Trained on NASA OMNI2 1966–2020 · Data: NOAA SWPC')
+    if USE_STRAT_WEIGHTED:
+        _model_desc = 'Stratified + Weighted Ensemble (3 regimes × [LSTM + Transformer + TCN], learned per-horizon weights)'
+    elif USE_WEIGHTED:
+        _model_desc = 'Weighted Ensemble (LSTM + Transformer + TCN · learned per-horizon meta-weights)'
+    elif USE_ENSEMBLE:
+        _model_desc = 'Stratified Ensemble (3 × LSTM, routed by Dst regime)'
+    else:
+        _model_desc = '2-layer LSTM with attention'
+    st.caption(f'Model: {_model_desc} · Trained on NASA OMNI2 1966–2020 · Data: NOAA SWPC')
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 2 — STORM REPLAY
@@ -2047,7 +2353,10 @@ with tab_replay:
         st.stop()
 
     try:
-        if USE_WEIGHTED:
+        if USE_STRAT_WEIGHTED:
+            storm_display, pred_df = precompute_replay_stratified_weighted(
+                strat_weighted_model, scaler_X, scaler_y, selected_storm)
+        elif USE_WEIGHTED:
             storm_display, pred_df = precompute_replay_weighted(
                 weighted_model, scaler_X, scaler_y, selected_storm)
         elif USE_ENSEMBLE:
@@ -2218,3 +2527,79 @@ with tab_replay:
         else:
             st.session_state.replay_step = new_step
         st.rerun()
+
+# ════════════════════════════════════════════════════════════════════════════════
+# TAB 3 — CME WATCH (every currently-tracked CME, not just the top banner pick)
+# ════════════════════════════════════════════════════════════════════════════════
+with tab_cme_watch:
+    st.markdown('#### 🛰️ All Currently Tracked CMEs')
+    st.caption(
+        f'Every halo/partial-halo CME detected in the last {CME_CANDIDATE_DAYS} days whose predicted arrival '
+        'window hasn\'t passed yet — not just the single highest-probability one shown in the banner. '
+        'Sorted by soonest predicted arrival.'
+    )
+    try:
+        watch_now = pd.Timestamp.now(tz='UTC')
+        pending_cmes, _ = compute_cme_watchlist(watch_now, use_xray=USE_XRAY_CME)
+    except Exception as e:
+        pending_cmes = []
+        st.error(f'Could not fetch CME watchlist: {e}')
+
+    if not pending_cmes:
+        st.info('No Earth-directed CMEs currently pending arrival.')
+    else:
+        rows = []
+        for c in pending_cmes:
+            label, _ = storm_label(c['severity_dst'])
+            rows.append({
+                'Detected': c['cme_time'].strftime('%b %d, %H:%M UTC'),
+                'Likely Arrival': c['arrival_time'].strftime('%b %d, %H:%M UTC'),
+                '± Arrival Error': f'{c["arrival_mae_h"]:.0f}h',
+                'Storm Probability': f'{c["probability"]*100:.0f}%',
+                'Est. Severity (Dst)': f'{c["severity_dst"]:+.0f} nT',
+                'Category if it hits': label,
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.caption(
+            'Based on automated real-time CME detection (CACTus) — coarser than the offline-validated '
+            f'numbers; treat as directional, not precise. {"Includes" if USE_XRAY_CME else "Excludes"} X-ray '
+            'flare data. Once a CME\'s predicted arrival window passes, it moves to the Archive tab.'
+        )
+
+# ════════════════════════════════════════════════════════════════════════════════
+# TAB 4 — ARCHIVE (storms that have resolved)
+# ════════════════════════════════════════════════════════════════════════════════
+with tab_archive:
+    st.markdown('#### 📁 Archive')
+    st.caption(
+        'Storms that have concluded — archived once observed Dst has peaked and started recovering. '
+        'Populated automatically from the Live Dashboard tab as storms resolve.'
+    )
+    archive_data = load_archive()
+
+    st.markdown('##### 🌩️ Archived Storms')
+    storms = archive_data.get('storms', [])
+    if not storms:
+        st.info('No resolved storms archived yet.')
+    else:
+        rows = []
+        for s in sorted(storms, key=lambda x: x['onset_time'], reverse=True):
+            label, _ = storm_label(s['intensity_dst'])
+            miss = abs(s['intensity_dst'] - s['predicted_intensity_dst'])
+            rec_time = s.get('recovery_time')
+            rows.append({
+                'Onset': pd.Timestamp(s['onset_time']).strftime('%b %d, %Y %H:%M UTC'),
+                'Onset Dst': f'{s["onset_dst"]:+.0f} nT',
+                'Peaked': pd.Timestamp(s['peak_time']).strftime('%b %d, %H:%M UTC'),
+                'Observed Peak': f'{s["intensity_dst"]:+.0f} nT',
+                'Category': label,
+                'Duration to Peak': f'{s["duration_h"]:.0f}h',
+                'Est. Recovery to Quiet': pd.Timestamp(rec_time).strftime('%b %d, %H:%M UTC') if rec_time else '—',
+                'Onset-Time Prediction': f'{s["predicted_intensity_dst"]:+.0f} nT',
+                'Prediction Miss': f'{miss:.0f} nT',
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.caption(
+        'These are the model\'s original predictions at time of archiving, not verified against what actually '
+        'happened — cross-check against the Storm Replay tab or records/ logs for ground truth.'
+    )

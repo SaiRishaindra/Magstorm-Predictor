@@ -35,23 +35,24 @@ peaks — and it's what this model provides.
    initial phase        main phase                     recovery phase
    (brief compression)  (Dst drops into storm -> min)  (Dst climbs back)
                         ^                    ^          ^
-                        MODEL FIRES HERE     predicts   (not modelled -- see note below)
-                        (fresh crossing      depth +
-                         into storm)         timing
+                        MODEL FIRES HERE     predicts   RECOVERY MODEL FIRES HERE
+                        (fresh crossing      depth +    (once peak is observed)
+                         into storm)         timing     predicts time back to quiet
 ```
 
 - **Model A/B** (`app.py`): short-term Dst nowcast/forecast from live solar wind (+1h to +24h).
 - **CME model** (`cme_model.ipynb`): multi-day-ahead — "a CME is coming in a few days."
 - **This model**: fires at the **start of the main phase** (Dst freshly crosses into storm) — "a storm just began;
   here's how deep it's headed and when it'll bottom out."
-- **Recovery phase**: explicitly out of scope for now (a future model could predict recovery duration from storm
-  depth + ongoing IMF driving, using only data already on hand — no new source needed).
+- **Recovery-phase model** (`data/recovery_model.pkl`, trained in `main_phase.ipynb` Section 12): fires once the
+  peak is *observed* (not predicted) — "the storm has peaked; here's when it'll return to quiet." See
+  [Recovery-Phase Model](#recovery-phase-model) below.
 
 ## What It Predicts
 
 For the most recent detected storm onset, the banner shows:
 
-- **Severity group** — {G1,G2} minor/moderate vs {G3,G4,G5} strong/severe/extreme
+- **Severity group** — three groups: {G1,G2} minor/moderate, {G3} strong, {G4,G5} severe/extreme
 - **Intensity** — the Dst minimum the main phase will reach (± MAE)
 - **Duration / peak timing** — hours from onset to that minimum, surfaced as "peak in ~Nh"
 
@@ -109,23 +110,53 @@ Detected ~4,278 onsets across 1963–2026 with the v2 definition — real storm-
 
 ## Features
 
-13 onset-time features — everything measurable as the storm begins, plus the pre-storm state:
+19 features (13 original onset-time features + 6 added after an ablation study — see below):
 
 | Group | Features | Notes |
 |---|---|---|
 | Onset depth/rate | `onset_dst`, `onset_drop_rate` | How deep Dst already is at onset, and how steeply it's plunging (nT/h, negative = steeper) — the strongest onset signals |
-| Shock kinematics | `onset_pressure_jump`, `onset_speed`, `onset_bz`, `onset_by`, `onset_density` | |
+| Shock kinematics | `onset_pressure_jump`, `onset_speed`, `onset_bz`, `onset_by`, `onset_density`, `onset_bt` | `onset_bt` (total field magnitude) added — see below |
 | Activity at onset | `onset_ae` (substorm/auroral), `onset_kp` | |
 | Solar-cycle phase | `onset_f107` (10.7 cm solar flux) | Top severity-classifier feature — the "check other data" effort paid off here |
-| Preconditioning | `precond_dst_mean`, `precond_dst_min`, `precond_kp_mean` (48 h before onset) | |
+| Coupling | `onset_newell` | Newell coupling function — `v^(4/3) · Bt^(2/3) · sin^(8/3)(clock_angle/2)`, a validated geoeffectiveness proxy |
+| Preconditioning | `precond_dst_mean`, `precond_dst_min`, `precond_kp_mean`, `precond_ae_max` (48 h before onset) | `precond_ae_max` added — see below |
+| Post-onset persistence | `fh_mean_ey`, `fh_integrated_ey`, `fh_min_bz` (1h–4h after onset) | Whether southward driving *continues* just after onset, not just its value at the instant of onset — see below |
+
+### Feature ablation (added 6 features on top of the original 13)
+
+A broader candidate list (~20 features across onset IMF components, shock jumps, coupling functions,
+post-onset trend, extended preconditioning, and ionospheric TEC) was tested empirically via chronological
+train/test ablation, not chosen by theory alone. Full candidate list and results are preserved in the project
+history; summary:
+
+- **Kept** (measured real, consistent importance): `onset_bt`, `onset_newell`, `precond_ae_max`, `fh_mean_ey`,
+  `fh_integrated_ey`, `fh_min_bz` — the post-onset Bz-persistence trio (`fh_*`, a 1–3h window starting 1h after
+  onset) turned out to be the single strongest addition, which makes physical sense: whether southward driving
+  *continues* just after onset is a better predictor than its instantaneous value at the onset hour.
+- **Dropped — near-zero measured importance**: `onset_clock_angle`, `precond_dst_std`, `fh_southward_duration`,
+  `onset_epsilon`, `fh_mean_bz`, `fh_integrated_bz`, `precond_kp_max`, `precond_ae_mean`, `onset_speed_jump`,
+  `onset_density_jump`, `onset_al`, `onset_au`.
+- **Dropped — poor data availability**: `onset_temperature` (29.7% NaN in OMNI2), `onset_pc` (21.9% NaN),
+  `onset_al`/`onset_au` (11% NaN) — including these in the ablation shrank usable training events by ~19% for
+  no measured benefit.
+- **Rejected a tempting-looking longer post-onset window**: testing 6h/12h/24h post-onset windows (instead of
+  3h) showed intensity MAE improving monotonically with window length while duration MAE stayed flat/noisy —
+  the tell that this was **data leakage**, not signal. A storm's own minimum is often reached within 24h of
+  onset, so a 24h "post-onset" feature window can extend past the minimum itself, partly predicting the outcome
+  from data measured after it happened. The 3h window is the largest window confirmed leak-free.
+- TEC (ionospheric data) was **not** retested — see [below](#the-tec-investigation-and-why-it-was-dropped),
+  already shown not to move intensity/duration MAE.
 
 ## Model Architecture
 
-Two-stage stratified, 5 sub-models total (all `scikit-learn` `GradientBoosting`):
+Two-stage stratified, 7 sub-models total (all `scikit-learn` `GradientBoosting`):
 
-1. **Stage 1 — severity classifier**: predicts {G1,G2} vs {G3,G4,G5}. Tuned via `GridSearchCV` + `TimeSeriesSplit`
-   (5 folds, no shuffling).
-2. **Stage 2 — per-group regressors**: two specialist pairs (intensity + duration), one per severity group. At
+1. **Stage 1 — severity classifier**: 3-way multiclass, predicts `minor_moderate` ({G1,G2}, Dst > −100 nT),
+   `strong` ({G3}, −200 < Dst ≤ −100 nT), or `severe_extreme` ({G4,G5}, Dst ≤ −200 nT). Originally a binary
+   {G1,G2} vs {G3,G4,G5} split; G3 was split out from the extreme tail into its own group since it's far more
+   common than G4/G5 (278 vs 53 events) and NOAA's own G-scale treats them as distinct severities. Tuned via
+   `GridSearchCV` + `TimeSeriesSplit` (5 folds, no shuffling), scored on one-vs-rest macro AUC.
+2. **Stage 2 — per-group regressors**: three specialist pairs (intensity + duration), one per severity group. At
    inference, each event is routed to a pair by the Stage-1 *prediction* (not the true group), because severity
    isn't known yet — this is *predict-then-route*, unlike the app's Stratified Ensemble which routes on
    already-observed current Dst.
@@ -133,25 +164,73 @@ Two-stage stratified, 5 sub-models total (all `scikit-learn` `GradientBoosting`)
 Train/test split is **chronological** (80/20 by time), not random — solar activity is autocorrelated across the
 ~11-year cycle, so a random split would leak nearby events and overstate accuracy.
 
+**Group sizes** (train / test): `minor_moderate` 2033 / 521, `strong` 145 / 25, `severe_extreme` 27 / 6 — the
+severe_extreme regressor pair is trained and evaluated on a small sample, so its individual numbers are less
+statistically solid than the other two groups (same caveat the 2-group model already had for its {G3,G4,G5}
+tail, just now isolated to the smaller of the two tail groups instead of spread across both).
+
 ## Evaluation
 
-Chronological holdout (559 test events, 2016-05 to 2026-05):
+Chronological holdout (552 test events, 2016-08 to 2026-05). 95% CIs are bootstrapped (1,000 resamples of the
+test set) — see `main_phase.ipynb` Section 11:
 
-| Metric | Value | Naive baseline |
-|---|---|---|
-| Severity classifier AUC | **0.823** | 0.5 |
-| Severity classifier accuracy | **91.9%** | — |
-| Intensity MAE | **17.3 nT** | 27.7 nT (always predict the mean) |
-| Duration MAE | **26.9 h** | 30.1 h (always predict the mean) |
+| Metric | Original (13 feat, buggy duration label) | Current (19 feat, fixed duration label) | 95% CI |
+|---|---|---|---|
+| Severity classifier AUC (one-vs-rest macro, 3 groups) | 0.823 (binary) | **0.938** | [0.895, 0.977] |
+| Severity classifier accuracy | 91.9% (binary) | **95.5%** | [93.8%, 97.1%] |
+| Intensity MAE | 17.3 nT (naive: 27.7 nT) | **10.4 nT** | [8.8, 12.0] nT |
+| Duration MAE | 26.9 h (naive: 30.1 h) | **5.1 h** | [4.7, 5.5] h |
+
+**Read the CIs before trusting small deltas.** A change that moves intensity MAE from 10.4 to 10.3 nT (for
+example) is well inside this ±1.6 nT band and should not be treated as a real improvement — this is exactly
+what happened when several alternative model families were benchmarked (see
+[Model Architecture](#model-architecture) ablation note): all of them landed inside this same noise band.
+
+### Per-group breakdown — the blended average hides the real picture
+
+The single "10.4 nT" headline number is dominated by the 521 `minor_moderate` test events (out of 552) and
+badly understates error on the storms that actually matter operationally:
+
+| Group | Test n | Intensity MAE | Duration MAE |
+|---|---|---|---|
+| `minor_moderate` (G1/G2) | 521 | **7.1 nT** | 5.1 h |
+| `strong` (G3) | 25 | **52.9 nT** | 5.8 h |
+| `severe_extreme` (G4/G5) | 6 | **121.5 nT** | 6.2 h |
+
+On the rarest, most severe storms — the ones a user most needs an accurate warning for — the model is off by
+50–120 nT on average, not ~10 nT. This is expected given the tiny sample sizes (25 and 6 test events
+respectively) rather than a modeling failure per se, but it means **the headline metric should not be quoted
+alone** when describing this model's real-world reliability. Any future work on the severe tail (more historical
+G4/G5 events, a different model for that group specifically) should be judged against these per-group numbers,
+not the blended one.
 
 Much sharper than the CME model (AUC 0.61) — expected, since this scores an *already-happening* storm rather than
-forecasting a remote future event. Intensity prediction beats naive substantially (aided by `onset_dst` — the storm
-is already at a known depth when detected). Duration is the weaker prediction, because how long the main phase lasts
-depends heavily on how long IMF Bz stays southward *after* the onset — information the onset moment doesn't fully
-contain.
+forecasting a remote future event.
 
-Feature importance is led by `onset_f107`, `onset_kp`, and `onset_drop_rate` (the steeper the initial plunge, the
-deeper the storm).
+### The duration-label bug (found investigating why duration MAE ~27h looked wrong)
+
+The original duration figure — 27h MAE — looked suspicious against a **true median main-phase duration of only
+~12h** (the labeling searched forward from onset up to a flat 120h/5-day cap for the Dst minimum). Checked
+directly: **91.3% of events with a labeled duration > 48h** (92.9% of events sitting near the 120h cap) had a
+**separate, later onset occur before the labeled minimum was reached** — meaning the duration/intensity label
+for those events was picking up a different, unrelated storm's dip, not a continuation of the original main
+phase. This produced a heavily right-skewed, partly-garbage duration target (mean 31h vs median 12h, 9.9% of
+events piled up at the 120h cap) that no feature set could have realistically predicted well.
+
+**Fix:** truncate the forward search for the main-phase minimum at the *next detected onset*, if one occurs
+before the 120h cap, instead of always searching the full 120h. This alone — before any of the new features
+above — took duration MAE from ~27h to ~5.2h and meaningfully improved the classifier and intensity regressor
+too (they'd been training/testing on the same contaminated events). The true post-fix duration distribution is
+much tighter: median 3h, p90 17h, only 0.4% of events beyond 72h — a realistic single-storm main-phase duration
+distribution, not an artifact of the label's search window.
+
+This is the same class of bug as the [onset-detection v1→v2 fix](#onset-detection) — a search/detection window
+running past the event boundary it should have stopped at — just found on the labeling side this time, via
+digging into why duration wasn't improving with new features rather than assuming it was a hard prediction
+ceiling.
+
+Feature importance (current model) is led by `fh_mean_ey`, `fh_min_bz`, and `fh_integrated_ey` — the post-onset
+persistence trio — followed by `onset_dst`, `onset_drop_rate`, `onset_speed`, and `onset_bt`.
 
 ## The TEC Investigation (and why it was dropped)
 
@@ -184,6 +263,38 @@ IONEX grid, not just the cached global-mean scalar) and wasn't pursued here.
 TEC was dropped from the final model. The cached data remains in `data/ionex_cache/` for anyone who wants to revisit
 with a regional approach.
 
+## Recovery-Phase Model
+
+Added as Tier 1.5 of the improvement roadmap — the missing third leg of the storm lifecycle (onset → peak was
+already covered; peak → quiet was not). Fires once a storm's peak is **observed** in the live data (i.e. once
+the main-phase model's own `resolved_from_data` guardrail has triggered — see
+[What It Predicts](#what-it-predicts)), and predicts how many more hours until Dst climbs back to quiet
+(≥ −20 nT, the same threshold used to define a "quiet" period before onset).
+
+**Labels:** for every historical onset's peak, search forward for the first hour Dst ≥ −20 nT, truncated at the
+*next* detected onset if one occurs first — same anti-contamination fix used for the main-phase duration label
+(see [The duration-label bug](#the-duration-label-bug-found-investigating-why-duration-mae-27h-looked-wrong)).
+Events that don't recover within a 240h (10-day) cap or before the next onset are dropped as censored rather
+than mislabeled.
+
+**Features (8):** `peak_dst` (how deep it got), `duration_to_peak_h`, `onset_kp`, `onset_f107`, `onset_ae`,
+`severity_code`, and a 1–4h post-*peak* Bz/speed window (`post_peak_bz_mean`, `post_peak_speed_mean`) — mirrors
+the main-phase model's `fh_*` post-onset features, but centered on the peak instead of the onset: sustained
+southward Bz or high solar wind speed *after* the peak prolongs recovery.
+
+**Model:** single `GradientBoostingRegressor`. **Artifact:** `data/recovery_model.pkl`. **Notebook:**
+`main_phase.ipynb` Section 12.
+
+**Evaluation** (chronological holdout, 534 test events): recovery-duration MAE **8.5h** vs naive mean-prediction
+**16.3h** — a genuine, non-trivial improvement (~48% better than naive), not just noise. Feature importance is
+dominated by `peak_dst` (0.76) and `post_peak_speed_mean` (0.09) — both physically sensible: deeper storms and
+sustained high-speed solar wind after the peak both prolong the return to quiet.
+
+**Wired into the app:** `compute_main_phase_outlook()` computes a recovery estimate whenever `resolved_from_data`
+is true, shown in the Storm Alert Banner as "est. recovery to quiet <time> (±Nh)" alongside the observed-peak
+line, and persisted into `data/archive.json` when the storm is archived (`recovery_time` field). Best-effort —
+wrapped in its own try/except so a failure here never breaks the rest of the banner.
+
 ## How It's Wired Into the App
 
 In `app.py`:
@@ -204,14 +315,23 @@ In `app.py`:
 
 - **Only fires after a storm starts** — by design. It is not an early-warning system; it's a "now that it's
   starting, here's how bad it gets" system.
-- **Duration is the weaker prediction** — main-phase length depends on post-onset IMF Bz persistence, which the
-  onset moment can't fully see.
-- **AE imputed live** — no real-time AE feed; low-importance, so minor impact, but the live prediction is very
-  slightly less informed than the offline-validated numbers.
+- **Duration prediction now uses a 1–3h post-onset window** (`fh_*` features) — a small trade of lead time for
+  a much stronger signal (see the [duration-label bug fix](#the-duration-label-bug-found-investigating-why-duration-mae-27h-looked-wrong)
+  above). Longer windows (6h+) were tested and rejected — they leak information about the storm's own outcome.
+- **AE imputed live** — no real-time AE feed for `onset_ae` or the newer `precond_ae_max`; low-importance, so
+  minor impact, but the live prediction is very slightly less informed than the offline-validated numbers.
 - **Hourly-resolution onset detection** — a Dst downward crossing at hourly cadence is coarser than a true
   minute-cadence catalog; for the fastest storms (Dst plunging tens of nT/h), the onset hour may already be well
   into the main phase, limiting lead time. The observed-Dst override ensures the *displayed* peak is still correct
   even when the one-shot prediction can't be.
-- **G4/G5 are rare** — folded into the "strong_plus" group rather than modelled individually, because there are too
-  few extreme events to support a dedicated split. So intensity for the most extreme storms rests on relatively few
-  examples.
+- **G4/G5 are rare** — now split into their own `severe_extreme` group (27 train / 6 test events) rather than
+  folded into a combined {G3,G4,G5} group. This gives G3 its own dedicated regressor pair (145 train events,
+  much more solid), but the severe_extreme pair itself is still trained/evaluated on a small sample — treat its
+  individual intensity/duration numbers as the least statistically solid of the three groups. **Measured
+  impact:** intensity MAE is 7.1 nT on `minor_moderate` events vs 52.9 nT on `strong` and 121.5 nT on
+  `severe_extreme` — see [Per-group breakdown](#per-group-breakdown--the-blended-average-hides-the-real-picture).
+- **Model family is not the bottleneck** — GradientBoosting, XGBoost, LightGBM, RandomForest, HistGB, and
+  soft-vote ensembles of all of them were benchmarked head-to-head on the identical chronological split. All
+  landed within the bootstrap noise band (±1.6 nT intensity, ±0.4h duration — see
+  [Evaluation](#evaluation)). Further improvement needs new data (sub-hourly OMNI, more severe-storm history,
+  CME linkage) or better features, not a different tabular model family.

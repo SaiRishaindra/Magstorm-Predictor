@@ -70,14 +70,18 @@ Fires the moment a storm's main phase actually **begins** (a fresh downward Dst 
 recovery-phase bounce) and predicts how deep it will get and how long until it bottoms out.
 
 - Notebook: `main_phase.ipynb` · Artifact: `data/main_phase_model.pkl`
-- **Two-stage stratified architecture** (5 sub-models, all `GradientBoosting`):
-  1. Severity classifier — {G1,G2} minor/moderate vs {G3,G4,G5} strong/severe/extreme
-  2. Two specialist regressor pairs (intensity + duration), one per severity group, routed by the classifier's
+- **Two-stage stratified architecture** (7 sub-models, all `GradientBoosting`):
+  1. Severity classifier — 3-way: {G1,G2} minor/moderate vs {G3} strong vs {G4,G5} severe/extreme
+  2. Three specialist regressor pairs (intensity + duration), one per severity group, routed by the classifier's
      *prediction* (true severity isn't known yet)
-- **13 features**: onset depth/rate, shock kinematics (pressure jump, speed, Bz, By, density), AE, Kp, f10.7 solar
-  flux, and 48h pre-onset conditioning (Dst mean/min, Kp mean)
-- **Accuracy** (chronological holdout, 559 events 2016–2026): classifier AUC 0.823 / accuracy 91.9%, intensity MAE
-  17.3 nT, duration MAE 26.9h — both well ahead of naive baselines
+- **19 features**: onset depth/rate, shock kinematics (pressure jump, speed, Bz, By, density, Bt), AE, Kp, f10.7
+  solar flux, Newell coupling, 48h pre-onset conditioning (Dst mean/min, Kp mean, AE max), and a 1–3h post-onset
+  Bz-persistence window — added after an ablation study, the single strongest addition
+- **Accuracy** (chronological holdout, 552 events 2016–2026): classifier AUC 0.938 (one-vs-rest macro) / accuracy
+  95.5%, intensity MAE 10.4 nT, duration MAE 5.1h — both well ahead of naive baselines. A **duration-labeling bug**
+  was found and fixed along the way: ~91% of long-duration events were contaminated by a later, unrelated storm
+  caught inside the label's 120h forward-search window, inflating duration MAE from a true ~5h to ~27h — see
+  `docs/MAIN_PHASE.md`.
 - **TEC was investigated and dropped**: ionospheric Total Electron Content from CODE IONEX maps gave a real
   classifier AUC bump (0.823 → 0.862) but no improvement to intensity/duration MAE — the metrics users actually
   see. Reproducible pipeline + predicted-vs-observed examples in `tec_investigation.ipynb`; writeup in
