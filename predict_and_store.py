@@ -4,10 +4,14 @@ Headless prediction runner — no Streamlit, no browser, no UI.
 Runs the exact same pipeline app.py's Live Dashboard tab runs (fetch live NOAA
 data -> run Model B -> run Model A -> CME outlook -> main-phase outlook),
 inserts one summary row into the `storm_predictions` Supabase table, and
-generates + uploads a forecast-vs-actual Dst chart image to Supabase Storage
-so the static space-weather site can display both.
+generates + uploads the same Dst forecast-vs-actual chart app.py's Live
+Dashboard shows (chart_dst, lines 1451-1508) to Supabase Storage as a static
+PNG, so the static space-weather site can display it.
 
 Requires predictor_core.py to exist alongside this file.
+
+Static PNG export needs the `kaleido` package (plotly's headless renderer) —
+add it to requirements.txt: `pip install kaleido`.
 
 Usage:
     python predict_and_store.py
@@ -20,17 +24,13 @@ Environment variables required:
                               Storage; the site's public key only has SELECT
                               via RLS policy and public read on the bucket.
 """
-import io
 import os
 import sys
 import traceback
 
-import matplotlib
-matplotlib.use('Agg')  # headless — no display available in CI
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import torch
 from supabase import create_client
 
@@ -45,9 +45,87 @@ from predictor_core import (
     compute_cme_outlook, compute_main_phase_outlook,
 )
 
-CHART_HOURS_SHOWN = 48
 CHART_BUCKET = 'charts'
 CHART_FILENAME = 'latest_dst_forecast.png'
+
+# ── Verbatim from app.py (lines 1431-1449): chart theme + per-horizon colors ──
+DARK_BG  = '#0d1117'
+PANEL_BG = '#161b22'
+GRID_COL = '#2a2d35'
+_TRACK_COLORS = {1: '#fbbf24', 3: '#fb923c', 6: '#f87171'}
+
+
+def make_layout(title, ytitle, xtitle='UTC Time', height=280):
+    """Verbatim from app.py (line 1435)."""
+    return dict(
+        title=dict(text=title, font=dict(color='white', size=13)),
+        paper_bgcolor=DARK_BG, plot_bgcolor=PANEL_BG,
+        font=dict(color='white'),
+        xaxis=dict(gridcolor=GRID_COL, tickfont=dict(color='white'), title=xtitle),
+        yaxis=dict(gridcolor=GRID_COL, tickfont=dict(color='white'), title=ytitle),
+        legend=dict(bgcolor='#1c2128', font=dict(color='white')),
+        margin=dict(l=60, r=20, t=50, b=40),
+        height=height,
+    )
+
+
+def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
+    """Verbatim port of app.py's chart_dst (lines 1451-1508) — same traces,
+    same colors, same layout. Only difference: this returns a `go.Figure`
+    meant for `fig.write_image(...)` (static PNG) rather than
+    `st.plotly_chart(fig)` (interactive, in-browser)."""
+    forecast_times = [now_time + pd.Timedelta(hours=h) for h in HORIZONS]
+
+    # ±1 RMSE confidence band (RMSE is a good proxy for ±1σ prediction spread)
+    rmse_vals = [accuracy[f'+{h}h']['RMSE'] for h in HORIZONS]
+    upper = [float(p) + r for p, r in zip(pred_dst, rmse_vals)]
+    lower = [float(p) - r for p, r in zip(pred_dst, rmse_vals)]
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=df.index, y=df['Dst'], name='Observed Dst',
+                             line=dict(color='#4fc3f7', width=2)))
+
+    # Past forecasts — what the model predicted at each prior hour, plotted at
+    # the time the prediction was *for*, so it lines up against Observed Dst.
+    if track_df is not None and len(track_df) > 0:
+        display_start = df.index.min()
+        for h in HORIZONS:
+            col = f'pred_{h}h'
+            if col not in track_df:
+                continue
+            target_times = track_df.index + pd.Timedelta(hours=h)
+            mask = target_times >= display_start
+            if not mask.any():
+                continue
+            target_times = target_times[mask]
+            fig.add_trace(go.Scatter(
+                x=target_times, y=track_df[col][mask],
+                name=f'Past +{h}h forecast',
+                mode='lines',
+                line=dict(color=_TRACK_COLORS.get(h, '#fbbf24'), width=1.3, dash='dot'),
+                opacity=0.6,
+            ))
+
+    # Confidence band — filled polygon upper→lower
+    fig.add_trace(go.Scatter(
+        x=forecast_times + forecast_times[::-1],
+        y=upper + lower[::-1],
+        fill='toself',
+        fillcolor='rgba(251,191,36,0.12)',
+        line=dict(color='rgba(0,0,0,0)'),
+        name='±1σ uncertainty',
+        hoverinfo='skip',
+    ))
+
+    fig.add_trace(go.Scatter(x=forecast_times, y=pred_dst, name='Forecast',
+                             mode='lines+markers',
+                             line=dict(color='#fbbf24', width=2, dash='dash'),
+                             marker=dict(size=10, color='#fbbf24')))
+    fig.add_hline(y=-50,  line=dict(color='#f59e0b', dash='dot', width=1))
+    fig.add_hline(y=-100, line=dict(color='#ef4444', dash='dot', width=1))
+    fig.add_vline(x=now_time.isoformat(), line=dict(color='white', dash='dash', width=1))
+    fig.update_layout(**make_layout('Dst Index — Observed & Forecast  (shaded = ±1σ)', 'Dst (nT)'))
+    return fig
 
 
 def pick_best_model_b():
@@ -86,41 +164,6 @@ def make_window_predict_fn(variant_name, model, scaler_X, scaler_y):
             raise ValueError(f'Unknown variant: {variant_name}')
         return scaler_y.inverse_transform(pred_scaled)[0]
     return fn
-
-
-def generate_forecast_chart(df, track_df, hours_shown=CHART_HOURS_SHOWN):
-    """Observed Dst vs the model's own +1h forecast, shifted forward in time
-    so both lines line up against what actually happened at that hour. Not a
-    byte-for-byte port of app.py's Plotly chart_dst (that function's full body
-    wasn't part of what was read from app.py) — this is a from-scratch
-    matplotlib equivalent built for a static PNG rather than an interactive
-    Streamlit chart."""
-    cutoff = df.index[-1] - pd.Timedelta(hours=hours_shown)
-    actual = df[df.index >= cutoff]['Dst']
-
-    fig, ax = plt.subplots(figsize=(9, 3.2), dpi=110)
-    ax.plot(actual.index, actual.values, color='#003366', linewidth=1.6, label='Observed Dst')
-
-    if track_df is not None and 'pred_1h' in track_df.columns and len(track_df):
-        pred = track_df[track_df.index >= cutoff - pd.Timedelta(hours=1)]['pred_1h']
-        if len(pred):
-            shifted_index = pred.index + pd.Timedelta(hours=1)
-            ax.plot(shifted_index, pred.values, color='#cc3300', linewidth=1.3,
-                     linestyle='--', label='Forecast (+1h, made 1h ahead)')
-
-    ax.axhline(0, color='#999999', linewidth=0.5)
-    ax.set_ylabel('Dst (nT)')
-    ax.set_title(f'Geomagnetic Storm Predictor — last {hours_shown}h', fontsize=10)
-    ax.legend(loc='lower left', fontsize=8, frameon=False)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %HUTC'))
-    fig.autofmt_xdate(rotation=30)
-    fig.tight_layout()
-
-    buf = io.BytesIO()
-    fig.savefig(buf, format='png')
-    plt.close(fig)
-    buf.seek(0)
-    return buf.read()
 
 
 def upload_chart(sb, png_bytes):
@@ -192,9 +235,9 @@ def build_summary_and_chart():
             f"duration ~{mp['duration_h']:.1f}h"
         )
 
-    # Walk-forward backtest track (for the forecast-vs-actual chart). Cheap: a
-    # few dozen small-model forward passes over the live window, not a big deal
-    # to redo every 15 minutes.
+    # Walk-forward backtest track (for the "past forecast" dotted lines on the
+    # chart). Cheap: a few dozen small-model forward passes over the live
+    # window, not a big deal to redo every 15 minutes.
     try:
         track_fn = make_window_predict_fn(variant_name, model, scaler_X, scaler_y)
         track_df = compute_forecast_track(df, track_fn)
@@ -202,7 +245,10 @@ def build_summary_and_chart():
         traceback.print_exc()
         track_df = None
 
-    chart_png = generate_forecast_chart(df, track_df)
+    fig = chart_dst(df, pred_dst, now_time, accuracy=acc, track_df=track_df)
+    # scale=2 -> effectively 2x resolution (960x560 base -> ~1920x1120), crisper
+    # on high-DPI displays; kaleido renders this headlessly, no browser needed.
+    chart_png = fig.to_image(format='png', width=960, height=400, scale=2)
 
     summary = {
         'dst_now':             float(df['Dst'].iloc[-1]),
