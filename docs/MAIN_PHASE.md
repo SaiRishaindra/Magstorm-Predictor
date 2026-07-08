@@ -263,6 +263,73 @@ IONEX grid, not just the cached global-mean scalar) and wasn't pursued here.
 TEC was dropped from the final model. The cached data remains in `data/ionex_cache/` for anyone who wants to revisit
 with a regional approach.
 
+### Follow-up: Regional TEC (the approach flagged above as "not pursued")
+
+Revisited later with genuinely better data: NASA SPDF's `tec15min_igs` archive (`data/download_tec.ps1`,
+`data/tec_cache/`) — a **15-minute, full 71×73 lat/lon grid** (1995, then 1998–2026 continuously), a real
+upgrade over the earlier 2-hour global-mean CODE IONEX attempt in both time resolution and — critically — actual
+spatial resolution, which is what the original attempt's failure was attributed to.
+
+**Coverage:** downloaded per onset-event date only (not a full backfill) — 1,148 of 1,650 needed dates
+successfully fetched (the rest are genuine archive gaps, concentrated in 1998, the archive's earliest sparse
+year). This gives **1,191 of 4,278 onset events (28%) a matched TEC value** — better than the original
+investigation's 12.3%, but still a minority of the full dataset.
+
+**Three variants tried, all measured, none conclusively confirmed:**
+
+| Variant | Feature(s) | Same-subset baseline MAE | With TEC | Bootstrap 95% CI on delta |
+|---|---|---|---|---|
+| Concurrent (at onset), all-longitude equatorial band | `equatorial_tec`, `tec_spatial_anomaly` (mean TEC in ±20° lat, spatial anomaly vs global mean, at the onset timestamp) | 15.54 nT (n=233 test) | 14.58 nT | **[-2.86, +0.10]** — crosses zero |
+| Concurrent, dusk-sector-narrowed | Same, but restricted to the 12:00–18:00 local-time sector (where prompt-penetration effects are strongest per the literature) | 15.54 nT | 14.69 nT (**worse** than all-longitude) | [-2.61, +0.40] — crosses zero |
+| Precursor (pre-onset window) | `precond_tec_mean/min/anomaly` over the 24h before onset — analogous to the existing `precond_dst_mean` pattern | 11.08 nT (n=44 test) | 11.44 nT | [-1.77, +2.11] — crosses zero, but n too small to mean much |
+
+**Why dusk-sector-narrowing made things worse, not better:** restricting to a local-time band means averaging
+far fewer grid cells at any moment, so the noise increase apparently outweighed the gain from better physical
+targeting. The all-longitude average, despite being less precisely targeted, benefits from more spatial
+smoothing.
+
+**Why the precursor variant collapsed:** it needs the onset date *and* the day before, but the bulk download
+only fetched exact onset dates — so precursor coverage fell to 225 events (44 in test), an order of magnitude
+too small to say anything. This is a data-coverage gap, not a finding about the hypothesis itself; it remains
+genuinely untested.
+
+**A real trained artifact was built anyway** — `data/main_phase_tec_model.pkl`, same 3-way-classifier +
+per-group-regressor architecture as production, trained on the 1,191-event TEC-covered subset (all-longitude
+variant). Classifier AUC 0.821, accuracy 91.0%, intensity MAE 14.45 nT, duration MAE 5.49 h (both beat naive).
+`tec_spatial_anomaly` and `equatorial_tec` rank #11 and #13 of 21 features by importance — real and nonzero
+(unlike the original global-mean `tec_anomaly`'s exact zero), but modest, well behind `fh_min_bz`. This model's
+absolute numbers trail full production (14.45 vs 10.4 nT) primarily because of the smaller/more-restricted
+training set (928 vs 2,205 events), not because TEC hurts.
+
+**Conclusion — not adopted into production.** Every variant leans toward a small positive effect, none clears
+statistical significance at the sample sizes available, and even a best-case effect size would be modest (TEC
+never ranks above 11th of 21 features in any variant). The cost of fully resolving the ambiguity (multi-day
+precursor downloads at ~3.6GB, or waiting years for more storms to accumulate TEC coverage) isn't justified by
+the expected payoff. Documented here as **tested and inconclusive** — a real, nonzero signal exists, but not one
+worth the ongoing data-engineering cost right now. Revisit if TEC coverage naturally grows (e.g. if the live
+GloTEC feed is later used to build coverage forward from today) or if a future storm cycle produces enough new
+covered events to meaningfully shrink the confidence intervals above.
+
+## Conformal Prediction Intervals
+
+Added as Tier 1.1 — a point estimate plus one global MAE hides that error scale varies enormously by severity
+group (see [Per-group breakdown](#per-group-breakdown--the-blended-average-hides-the-real-picture): 7.1 nT for
+`minor_moderate` vs 121.5 nT for `severe_extreme`). Instead of a flat ± band, each group gets its own 80%
+prediction interval built from CV-conformal residuals (5-fold out-of-fold predictions on train, pooled to the
+80th-percentile absolute residual).
+
+**Verified, not assumed:** empirical coverage was checked on the held-out test set rather than trusting the
+theory blindly. `minor_moderate` genuinely lands close to the 80% target (77.4% intensity, 84.8% duration) and
+is marked `reliable: True`. `strong` and `severe_extreme` measure only 33–38% coverage despite the same
+procedure — with just 145 and 27 training events respectively, the CV residual quantile itself is too noisy for
+the conformal guarantee to hold in practice. Both are marked `reliable: False` rather than silently shown as if
+they were statistically valid.
+
+**Wired into the app:** `compute_main_phase_outlook()` reads `conformal_intervals` from the saved model and uses
+it in place of the flat global MAE whenever available; unreliable-group intervals are shown but explicitly
+labeled "low-confidence" in the banner. Saved as a `conformal_intervals` key inside `data/main_phase_model.pkl`
+(built in `main_phase.ipynb` Section 13) rather than a separate file.
+
 ## Recovery-Phase Model
 
 Added as Tier 1.5 of the improvement roadmap — the missing third leg of the storm lifecycle (onset → peak was

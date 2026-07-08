@@ -9,3 +9,4 @@ requests>=2.31
 matplotlib>=3.8
 ipykernel>=6.29
 jupyter>=1.0
+supabase>=2.31.0

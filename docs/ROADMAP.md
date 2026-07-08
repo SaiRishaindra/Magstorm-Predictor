@@ -23,7 +23,7 @@ re-deriving dead ends.
 
 | # | What | Status |
 |---|------|--------|
-| 1.1 | **Conformal prediction intervals** on Main-Phase intensity/duration (distribution-free calibrated bands, `mapie` library) | 🔲 Not started |
+| 1.1 | **Conformal prediction intervals** on Main-Phase intensity/duration | ✅ **Done.** CV-conformal, per severity group (5-fold out-of-fold residuals on train, pooled to an 80% quantile). Verified empirically on test rather than assumed: `minor_moderate` genuinely hits ~target coverage (77.4% vs 80%) and is marked reliable; `strong`/`severe_extreme` measured coverage is only 33–38% despite the theory — too few calibration events (145/27) — and are marked `reliable: False`, shown in the banner as "low-confidence" rather than a false guarantee. Saved into `data/main_phase_model.pkl` (`conformal_intervals` key), wired into the Storm Alert Banner, verified live against a real active storm. |
 | 1.2 | **Probability calibration for CME classifier** (isotonic on a time-ordered calibration slice, `CalibratedClassifierCV`) | ❌ **Falsified.** Tested both CV-based (5-fold TimeSeriesSplit) and prefit (85/15 held-out slice) calibration, isotonic and sigmoid methods, 4 variants total. Brier score got *worse* in every variant (0.179→0.182-0.185), AUC flat or worse. The uncalibrated baseline's reliability table already tracks observed frequency reasonably closely per bin — GBM's own `predict_proba` isn't meaningfully miscalibrated here, and with only 756 test / ~190 positive events there's too little data for isotonic/Platt scaling to improve on it. Not adopted. |
 | 1.3 | **Model A → probability reframe** — predict P(storm ≤ −50 nT within 6/12/24h) instead of regressing Dst it can't predict (+24h R² is currently negative) | 🔲 Not started |
 | 1.4 | **Cheap unexplored features**: 27-day recurrence, Russell-McPherron day-of-year, time-since-last-storm, storm-count-past-27d | ❌ **Falsified.** Tested via the same ablation harness: AUC 0.938→0.941 (inside the ±0.04 bootstrap noise band), intensity MAE actually got *worse* (10.38→10.47 nT), duration MAE worse (5.12→5.29h). `recur_dst_27d` had the highest individual importance (0.037) but net effect across all 5 is flat-to-negative. Not added to production — see the Falsified section below. (Alfvén Mach / plasma beta were dropped from the batch before testing — 30–32% NaN, same problem as already-rejected `onset_temperature`/`onset_pc`.) |
@@ -43,6 +43,7 @@ re-deriving dead ends.
 | 2.5 | **Ambient solar wind at CME launch** (join OMNI at eruption time) + drag-based transit correction | CME arrival | Standard drag-based-model physics; should beat the current 13.3h arrival MAE with zero new sources. |
 | 2.6 🧪 | **STEREO-A beacon in-situ data** (when longitudinally useful) | CME | Samples some CMEs days before Earth arrival from a different vantage point; even a simple "STEREO-A saw a shock" boolean could help arrival/severity. Fragile availability — build as an optional feature. |
 | 2.7 | **Pre-1963 great-storm augmentation** (Kyoto Dst back to 1957 + published Carrington-era catalogs) | Main-Phase severe tail | `severe_extreme` currently trains on only 27 events; even +15 real G4/G5 storms materially helps the group that matters most. |
+| 2.8 | **Regional TEC** (SPDF `tec15min_igs`, 15-min full lat/lon grid, 1998–2026) | Main-Phase | ⚠️ **Tested, inconclusive — not adopted.** Promoted from a Tier 4 moonshot once real regional data was found (vs. the earlier falsified 2h global-mean CODE IONEX). Three variants tried (concurrent onset TEC, dusk-sector-narrowed, pre-onset precursor window) — all lean toward a small positive effect (TEC ranks #11–13 of 21 features, nonzero unlike the original's exact-zero), none clear statistical significance at available sample sizes (28% coverage, 233 test events). A real trained artifact exists (`data/main_phase_tec_model.pkl`) but isn't in production. Full writeup: `docs/MAIN_PHASE.md` § Follow-up: Regional TEC. |
 
 ---
 
@@ -65,7 +66,6 @@ re-deriving dead ends.
 
 - 🧪 **CNN directly on LASCO/SDO images** — difference-image CME classification, bypassing catalog features entirely. Published approaches exist.
 - 🧪 **Coronal dimming features from SDO/AIA** as an Earth-directedness signal.
-- 🧪 **Regional TEC** from full IONEX lat/lon grids — the one TEC variant not yet falsified (see below).
 - 🧪 **Muon/neutron monitor Forbush-decrease precursors** — hours of pre-shock warning latent in cosmic-ray data; exotic but real literature.
 - 🧪 **HELCATS heliospheric-imager tracked CME kinematics** as mid-transit correction updates ("the CME is ahead/behind schedule").
 - **Alert delivery** (webhook/email/Telegram when any probability crosses a threshold) — a product feature, not a modeling one, but high user value.

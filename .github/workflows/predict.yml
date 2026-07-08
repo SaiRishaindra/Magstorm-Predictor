@@ -1,0 +1,48 @@
+# Place this file at: .github/workflows/predict.yml  (in the predictor repo)
+#
+# Runs predict_and_store.py on a schedule and inserts one row into Supabase.
+#
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   SUPABASE_URL           — e.g. https://tkwktiuqbafddghceyue.supabase.co
+#   SUPABASE_SERVICE_KEY   — service role key from Supabase project settings
+#                            (Settings -> API -> service_role). This is a
+#                            SECRET — never the public/anon key, never
+#                            committed to the repo.
+#
+# NOTE before this will actually run successfully: the model artifacts
+# (data/storm_model.pt, data/ensemble_model.pt, data/*.pkl, etc.) need to be
+# available to this workflow. If they're already committed to the repo (check
+# .gitignore — the raw OMNI2 training dataset is excluded per the project
+# summary, but the *trained* artifacts may or may not be), the checkout step
+# below is enough. If they're git-ignored too, add a step here to download
+# them from wherever they're actually hosted (a GitHub Release, Supabase
+# Storage, S3, etc.) before the "Run prediction" step.
+
+name: Storm prediction
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'   # every 15 minutes; adjust as needed
+  workflow_dispatch: {}       # lets you trigger a run manually from the Actions tab
+
+jobs:
+  predict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install supabase
+
+      - name: Run prediction and insert into Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python predict_and_store.py
