@@ -74,7 +74,10 @@ def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
     same colors, same layout. Only difference: this returns a `go.Figure`
     meant for `fig.write_image(...)` (static PNG) rather than
     `st.plotly_chart(fig)` (interactive, in-browser)."""
-    forecast_times = [now_time + pd.Timedelta(hours=h) for h in HORIZONS]
+    # kaleido's static-PNG export uses a stricter JSON serializer (orjson) than
+    # the browser renderer — it can't handle a plain list of pd.Timestamp
+    # objects, so build this as a proper DatetimeIndex instead.
+    forecast_times = pd.DatetimeIndex([now_time + pd.Timedelta(hours=h) for h in HORIZONS])
 
     # ±1 RMSE confidence band (RMSE is a good proxy for ±1σ prediction spread)
     rmse_vals = [accuracy[f'+{h}h']['RMSE'] for h in HORIZONS]
@@ -107,8 +110,10 @@ def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
             ))
 
     # Confidence band — filled polygon upper→lower
+    # (DatetimeIndex.append, not `+`, since `+` on two DatetimeIndex objects
+    # means elementwise arithmetic, not concatenation)
     fig.add_trace(go.Scatter(
-        x=forecast_times + forecast_times[::-1],
+        x=forecast_times.append(forecast_times[::-1]),
         y=upper + lower[::-1],
         fill='toself',
         fillcolor='rgba(251,191,36,0.12)',
