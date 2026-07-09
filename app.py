@@ -1135,14 +1135,14 @@ with tab_live:
     st.divider()
 
     st.subheader('Solar Wind & Forecast Charts')
-    st.plotly_chart(chart_dst(df_display, pred_dst, now_time, ACCURACY_ACTIVE, track_df), use_container_width=True)
+    st.plotly_chart(chart_dst(df_display, pred_dst, now_time, ACCURACY_ACTIVE, track_df), width='stretch')
 
     col_l, col_r = st.columns(2)
     with col_l:
-        st.plotly_chart(chart_bz(df_display), use_container_width=True)
-        st.plotly_chart(chart_speed(df_display), use_container_width=True)
+        st.plotly_chart(chart_bz(df_display), width='stretch')
+        st.plotly_chart(chart_speed(df_display), width='stretch')
     with col_r:
-        st.plotly_chart(chart_vbs(df_display), use_container_width=True)
+        st.plotly_chart(chart_vbs(df_display), width='stretch')
 
     st.divider()
 
@@ -1380,15 +1380,15 @@ with tab_replay:
     st.divider()
 
     # ── Replay charts ─────────────────────────────────────────────────────────
-    st.plotly_chart(chart_replay_dst(storm_display, pred_df, step), use_container_width=True)
+    st.plotly_chart(chart_replay_dst(storm_display, pred_df, step), width='stretch')
 
     rc1, rc2, rc3 = st.columns(3)
     with rc1:
-        st.plotly_chart(chart_replay_bz(storm_display, step),    use_container_width=True)
+        st.plotly_chart(chart_replay_bz(storm_display, step),    width='stretch')
     with rc2:
-        st.plotly_chart(chart_replay_speed(storm_display, step), use_container_width=True)
+        st.plotly_chart(chart_replay_speed(storm_display, step), width='stretch')
     with rc3:
-        st.plotly_chart(chart_replay_vbs(storm_display, step),   use_container_width=True)
+        st.plotly_chart(chart_replay_vbs(storm_display, step),   width='stretch')
 
     # ── Storm-level accuracy card ─────────────────────────────────────────────
     with st.expander('📊 Model accuracy on this storm'):
@@ -1451,7 +1451,7 @@ with tab_cme_watch:
                 'Est. Severity (Dst)': f'{c["severity_dst"]:+.0f} nT',
                 'Category if it hits': label,
             })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
         st.caption(
             'Based on automated real-time CME detection (CACTus) — coarser than the offline-validated '
             f'numbers; treat as directional, not precise. {"Includes" if USE_XRAY_CME else "Excludes"} X-ray '
@@ -1490,7 +1490,7 @@ with tab_archive:
                 'Onset-Time Prediction': f'{s["predicted_intensity_dst"]:+.0f} nT',
                 'Prediction Miss': f'{miss:.0f} nT',
             })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
     st.caption(
         'These are the model\'s original predictions at time of archiving, not verified against what actually '
         'happened — cross-check against the Storm Replay tab or records/ logs for ground truth.'
