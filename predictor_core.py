@@ -24,13 +24,25 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
+import socket
+
 import numpy as np
 import pandas as pd
 import requests
 import torch
 import torch.nn as nn
+import urllib3.util.connection as _urllib3_conn
 
 warnings.filterwarnings('ignore')
+
+# Force IPv4-only DNS resolution for all outbound HTTP (requests/urllib3).
+# Some environments (notably sandboxes) advertise IPv6 addresses that are
+# actually unreachable — Python's socket/urllib3 stack tries addresses in
+# getaddrinfo order with no IPv4/IPv6 racing (unlike curl's Happy Eyeballs),
+# so each blackholed IPv6 candidate burns its full connect timeout before
+# falling back to IPv4. With NOAA fetches retried up to 5x each, that alone
+# can stall the app for minutes even though IPv4 connects instantly.
+_urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
 
 # ── Routing thresholds ────────────────────────────────────────────────────────
 QUIET_THRESHOLD    = -50
@@ -997,6 +1009,44 @@ class EarlyWarnEnsemble:
         for r, sd in states.items(): self.models[r].load_state_dict(sd)
 
 
+# ── Model A v2 — classifier reframe (Tier 1.3) ─────────────────────────────────
+# The regression version above (EarlyWarnEnsemble) was retired: predicting the
+# raw Dst value from solar-wind-only features is a much harder task than
+# predicting Dst from Dst+Kp (Model B), and it showed at +24h -- R^2 was
+# *negative* (worse than always predicting the mean). It was also trained on
+# a corrupted OMNI2 parse (By/Bz/density read the wrong columns -- the same
+# bug found and fixed elsewhere in this project). Reframed as a classifier
+# predicting P(Dst <= -50 nT, i.e. Moderate-or-worse storm) at each horizon,
+# retrained on the corrected data: AUC went from R^2 0.166/0.094/-0.053 to
+# AUC 0.897/0.837/0.730 at +6h/+12h/+24h -- a genuinely large improvement,
+# not just a reframing. See docs/ROADMAP.md Tier 1.3 and data/model_a_classifier.pt.
+class EarlyWarnClassifierEnsemble:
+    REGIMES = ['quiet', 'moderate', 'intense']
+
+    def __init__(self, input_size, device='cpu'):
+        self.device = device
+        self.models = {r: StormLSTM(input_size).to(device) for r in self.REGIMES}
+
+    def get_regime(self, vbs_6h, bz_3h):
+        if vbs_6h >= VBS_INTENSE  or bz_3h <= BZ_INTENSE:  return 'intense'
+        if vbs_6h >= VBS_MODERATE or bz_3h <= BZ_MODERATE: return 'moderate'
+        return 'quiet'
+
+    def predict_proba(self, x_tensor, vbs_6h, bz_3h):
+        """Returns sigmoid probabilities [+6h, +12h, +24h] of Dst <= storm_threshold."""
+        m = self.models[self.get_regime(vbs_6h, bz_3h)]
+        m.eval()
+        with torch.no_grad():
+            return torch.sigmoid(m(x_tensor))
+
+    def eval(self):
+        for m in self.models.values(): m.eval()
+        return self
+
+    def load_state_dicts(self, states):
+        for r, sd in states.items(): self.models[r].load_state_dict(sd)
+
+
 # ── Accuracy tables (used by load_model()'s accuracy merge) ────────────────────
 ACCURACY = {
     '+1h': {'MAE': 2.8,  'RMSE': 4.7,  'R²': 0.948, 'Storm MAE': 8.4,  'Precision': '88.3%', 'Recall': '88.3%', 'F1': 0.883},
@@ -1067,6 +1117,24 @@ def run_model_a_prediction(ew, scaler_X_a, scaler_y_a, df):
     bz_3h  = float(df['Bz_3h'].iloc[-1])
     pred_s = ew.predict(X_t, vbs_6h, bz_3h).cpu().numpy()
     return scaler_y_a.inverse_transform(pred_s)[0]  # [+6h, +12h, +24h]
+
+
+def load_model_a_classifier():
+    ckpt = torch.load(DATA / 'model_a_classifier.pt', map_location=DEVICE, weights_only=False)
+    ew   = EarlyWarnClassifierEnsemble(input_size=len(ckpt['feature_cols']), device=DEVICE)
+    ew.load_state_dicts(ckpt['model_states'])
+    ew.eval()
+    return ew, ckpt['scaler_X'], ckpt.get('storm_threshold', -50.0), ckpt.get('metrics', {})
+
+
+def run_model_a_classifier_prediction(ew, scaler_X_a, df):
+    """Returns P(Dst <= storm_threshold) at [+6h, +12h, +24h] -- solar-wind-only,
+    no Dst/Kp input, so it can warn before the storm shows up in the indices."""
+    window = df[FEATURE_COLS_A].iloc[-LOOKBACK:].values
+    X_t    = torch.FloatTensor(scaler_X_a.transform(window)).unsqueeze(0).to(DEVICE)
+    vbs_6h = float(df['VBs_6h'].iloc[-1])
+    bz_3h  = float(df['Bz_3h'].iloc[-1])
+    return ew.predict_proba(X_t, vbs_6h, bz_3h).cpu().numpy()[0]  # [+6h, +12h, +24h] probabilities
 
 
 def fetch_live_data():

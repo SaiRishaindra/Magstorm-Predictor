@@ -515,7 +515,7 @@ ACCURACY_ENSEMBLE_DEFAULT = {
 # ── CSS ───────────────────────────────────────────────────────────────────────
 st.markdown("""
 <style>
-    .block-container { padding-top: 1rem; }
+    .block-container { padding-top: 3.5rem; }
     .metric-card {
         background: #161b22;
         border: 1px solid #2a2d35;
@@ -602,15 +602,19 @@ with st.sidebar:
 
     st.divider()
     st.header('Model A — Early Warning')
-    model_a_available = (DATA / 'model_a.pt').exists()
+    model_a_available = (DATA / 'model_a_classifier.pt').exists()
     USE_MODEL_A = st.toggle(
         'Enable (+6h/+12h/+24h)',
         value=model_a_available,
         disabled=not model_a_available,
-        help='Solar wind only model. Warns of incoming storms before Dst drops.',
+        help=(
+            'Solar wind only — no Dst/Kp input — so it can warn before Dst drops. '
+            'Predicts P(storm, Dst ≤ -50 nT) at each horizon (AUC 0.90/0.84/0.73). '
+            'Reframed from an earlier Dst-regression version whose +24h R² was negative.'
+        ),
     )
     if not model_a_available:
-        st.info('Run **`model_a.ipynb`** to enable early warning.', icon='ℹ️')
+        st.info('Run **`model_a.ipynb`** (Tier 1.3 classifier variant) to enable early warning.', icon='ℹ️')
 
     st.divider()
     st.header('CME Outlook')
@@ -690,13 +694,23 @@ else:
         st.stop()
 
 # ── Load Model A (early warning, independent of B choice) ─────────────────────
-model_a, scaler_Xa, scaler_ya, accuracy_a = None, None, None, {}
+# Two variants loaded together: the classifier (primary, actually validated -- AUC
+# 0.90/0.84/0.73) for P(storm), and the regression version (secondary/de-emphasized
+# display only) for a Dst value alongside it. The regression version's own R² is weak
+# (negative at +24h -- see docs/ROADMAP.md Tier 1.3) so it's shown as a smaller, softer
+# number under the probability rather than as the headline metric.
+model_a, scaler_Xa, model_a_threshold, model_a_metrics = None, None, -50.0, {}
+model_a_reg, scaler_Xa_reg, scaler_ya_reg = None, None, None
 if USE_MODEL_A:
     try:
-        model_a, scaler_Xa, scaler_ya, accuracy_a = load_model_a()
+        model_a, scaler_Xa, model_a_threshold, model_a_metrics = load_model_a_classifier()
     except Exception as e:
         st.warning(f'Model A could not be loaded: {e}')
         USE_MODEL_A = False
+    try:
+        model_a_reg, scaler_Xa_reg, scaler_ya_reg, _ = load_model_a()
+    except Exception:
+        model_a_reg = None  # optional -- forecast cards fall back to probability-only if missing
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
 tab_live, tab_replay, tab_cme_watch, tab_archive = st.tabs(
@@ -759,11 +773,20 @@ with tab_live:
 
     track_df = compute_forecast_track(df, _track_predict)
 
-    # Model A — early warning (+6h/+12h/+24h)
-    pred_early = None
+    # Model A — early warning (+6h/+12h/+24h) — P(storm, Dst <= model_a_threshold) is the
+    # primary, validated output. pred_early (a Dst value) is secondary/de-emphasized -- its
+    # own regression R² is weak (see load comment above) so it's shown smaller, not as the headline.
+    prob_early = None
     if USE_MODEL_A and model_a is not None:
         try:
-            pred_early = run_model_a_prediction(model_a, scaler_Xa, scaler_ya, df)
+            prob_early = run_model_a_classifier_prediction(model_a, scaler_Xa, df)
+        except Exception:
+            prob_early = None
+
+    pred_early = None
+    if USE_MODEL_A and model_a_reg is not None:
+        try:
+            pred_early = run_model_a_prediction(model_a_reg, scaler_Xa_reg, scaler_ya_reg, df)
         except Exception:
             pred_early = None
 
@@ -910,6 +933,10 @@ with tab_live:
                 timing = (f'peak in ~<b>{hrs_to_peak:.0f}h</b> '
                           f'(<b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> {duration_note})')
             verb, value_note = 'expected', intensity_note
+        resolved_note = (
+            " Peak value shown is observed (actual); the model's original onset-time "
+            "prediction is shown alongside it for comparison."
+        ) if mp["resolved_from_data"] else ""
         mp_line = (
             f'<div style="font-size:13px;color:#f59e0b;margin-top:4px;">'
             f'🌩️ Main-phase outlook: storm onset detected <b>{mp["onset_time"].strftime("%b %d, %H:%M UTC")}</b> '
@@ -919,7 +946,7 @@ with tab_live:
             f'&nbsp;|&nbsp; {timing}'
             f'<div style="font-size:11px;color:#6b7280;">Fires once a storm main phase begins — predicts how deep/long '
             f'it will get. AE imputed (no live feed).'
-            f'{" Peak value shown is observed (actual); the model\'s original onset-time prediction is shown alongside it for comparison." if mp["resolved_from_data"] else ""}</div>'
+            f'{resolved_note}</div>'
             f'</div>'
         )
     else:
@@ -971,13 +998,16 @@ with tab_live:
         )
 
     # ── Model A early warning banner ──────────────────────────────────────────
-    if pred_early is not None:
-        worst_early_idx = int(np.argmin(pred_early))
-        worst_early_dst = float(pred_early[worst_early_idx])
-        worst_early_h   = HORIZONS_A[worst_early_idx]
+    # Model A predicts P(storm, Dst <= model_a_threshold) per horizon -- not a Dst value
+    # (see predictor_core.py's EarlyWarnClassifierEnsemble docstring for why this replaced
+    # the earlier Dst-regression version).
+    if prob_early is not None:
+        worst_early_idx = int(np.argmax(prob_early))
+        worst_early_prob = float(prob_early[worst_early_idx])
+        worst_early_h    = HORIZONS_A[worst_early_idx]
+        prob_line_a = ' · '.join(f'+{h}h: {p*100:.0f}%' for h, p in zip(HORIZONS_A, prob_early))
 
-        if worst_early_dst <= -50:
-            ew_label, ew_color = storm_label(worst_early_dst)
+        if worst_early_prob >= 0.5:
             ew_time = now_time + pd.Timedelta(hours=worst_early_h)
             st.markdown(
                 f'<div style="background:#a78bfa18;border:2px solid #a78bfa;'
@@ -985,10 +1015,10 @@ with tab_live:
                 f'<div style="font-size:16px;font-weight:bold;color:#a78bfa;">'
                 f'🔭 EARLY WARNING — Model A (solar wind only)</div>'
                 f'<div style="font-size:14px;color:#e6edf3;margin-top:6px;">'
-                f'Forecasts <b style="color:{ew_color};">{ew_label}</b> conditions '
-                f'(<b>{worst_early_dst:+.0f} nT</b>) at <b>+{worst_early_h}h</b> '
+                f'<b style="color:#a78bfa;">{worst_early_prob*100:.0f}%</b> probability of storm '
+                f'(Dst ≤ {model_a_threshold:.0f} nT) at <b>+{worst_early_h}h</b> '
                 f'— estimated <b>{ew_time.strftime("%H:%M UTC")}</b> &nbsp;|&nbsp; '
-                f'+6h: {pred_early[0]:+.0f} · +12h: {pred_early[1]:+.0f} · +24h: {pred_early[2]:+.0f} nT'
+                f'P(storm): {prob_line_a}'
                 f'</div></div>',
                 unsafe_allow_html=True,
             )
@@ -998,8 +1028,8 @@ with tab_live:
                 'border-radius:10px;padding:10px 20px;margin-bottom:12px;">'
                 '<span style="color:#a78bfa;font-weight:bold;">🔭 Early Warning (Model A)</span>'
                 f'<span style="color:#8b949e;font-size:14px;margin-left:12px;">'
-                f'No significant storm in next 24h &nbsp;|&nbsp; '
-                f'+6h: {pred_early[0]:+.0f} · +12h: {pred_early[1]:+.0f} · +24h: {pred_early[2]:+.0f} nT'
+                f'No significant storm probability in next 24h &nbsp;|&nbsp; '
+                f'P(storm): {prob_line_a}'
                 f'</span></div>',
                 unsafe_allow_html=True,
             )
@@ -1054,32 +1084,53 @@ with tab_live:
                 f'{label}</div>'
                 f'<div style="font-size:12px;color:#8b949e;margin-top:4px;" '
                 f'title="Empirical Kp distribution at this Dst level, from OMNI2 1963-2026 (not a formula)">'
-                f'~Kp {kp_med:.1f} <span style="color:#6b7280;">({kp_p10:.1f}–{kp_p90:.1f})</span></div>',
+                f'~Kp {kp_med:.1f} <span style="color:#6b7280;">({kp_p10:.1f}–{kp_p90:.1f})</span></div>'
+                f'<div style="font-size:10px;color:#6b7280;margin-top:3px;">'
+                f'P(storm, Dst ≤ {STORM_THRESHOLD:.0f} nT): {prob:.0f}%</div>',
                 unsafe_allow_html=True,
             )
-            st.progress(min(max(prob / 100.0, 0.0), 1.0), text=f'P(storm, Dst ≤ {STORM_THRESHOLD:.0f} nT): {prob:.0f}%')
 
     # ── Model A early warning forecast ────────────────────────────────────────
-    if pred_early is not None:
+    # Shows both: the Dst forecast (pred_early) as the headline metric like Model B's
+    # cards, and P(storm) (prob_early -- the actually-validated output, AUC 0.90/0.84/0.73)
+    # as a small de-emphasized line underneath. pred_early's own regression R² is weak
+    # (negative at +24h -- docs/ROADMAP.md Tier 1.3), so it's shown softer/smaller, matching
+    # how it's already caveated in the sidebar toggle's help text.
+    if prob_early is not None:
         st.subheader('Early Warning — Model A  (+6h / +12h / +24h)')
         e1, e2, e3 = st.columns(3)
-        for col, h, dst in zip([e1, e2, e3], HORIZONS_A, pred_early):
-            label, color = storm_label(dst)
+        for col, h, p in zip([e1, e2, e3], HORIZONS_A, prob_early):
+            dst_val = pred_early[HORIZONS_A.index(h)] if pred_early is not None else None
+            if dst_val is not None:
+                label, color = storm_label(dst_val)
+            else:
+                label = 'Storm likely' if p >= 0.5 else 'Quiet likely'
+                color = '#f87171' if p >= 0.5 else '#4ade80'
             with col:
-                st.metric(f'+{h}h', f'{dst:+.0f} nT')
+                if dst_val is not None:
+                    st.metric(f'+{h}h', f'{dst_val:+.0f} nT')
+                else:
+                    st.metric(f'+{h}h', f'{p*100:.0f}%')
                 st.markdown(
                     f'<div class="storm-badge" style="background:{color}22;color:{color};'
-                    f'border:1px solid {color};opacity:0.85">{label}</div>',
+                    f'border:1px solid {color};opacity:0.85">{label}</div>'
+                    f'<div style="font-size:10px;color:#6b7280;margin-top:3px;">'
+                    f'P(storm, Dst ≤ {model_a_threshold:.0f} nT): {p*100:.0f}%</div>',
                     unsafe_allow_html=True,
                 )
-        # +6h agreement check
-        agree_diff = abs(float(pred_dst[2]) - float(pred_early[0]))
-        if agree_diff < 15:
-            st.success(f'+6h agreement: Model B {pred_dst[2]:+.0f} nT vs Model A {pred_early[0]:+.0f} nT — high confidence ({agree_diff:.0f} nT diff)')
-        elif agree_diff < 40:
-            st.warning(f'+6h divergence: Model B {pred_dst[2]:+.0f} nT vs Model A {pred_early[0]:+.0f} nT — moderate uncertainty ({agree_diff:.0f} nT diff)')
-        else:
-            st.error(f'+6h strong disagreement: Model B {pred_dst[2]:+.0f} nT vs Model A {pred_early[0]:+.0f} nT — high uncertainty ({agree_diff:.0f} nT diff)')
+
+        # +6h agreement check — compare Model A's P(storm) against Model B's storm_probability
+        # at the matching horizon (both are now probabilities, not a Dst-nT difference).
+        b_prob_6h = float(prob_dst[HORIZONS.index(6)]) if 6 in HORIZONS else None
+        a_prob_6h = float(prob_early[0]) * 100
+        if b_prob_6h is not None:
+            prob_diff = abs(a_prob_6h - b_prob_6h)
+            if prob_diff < 15:
+                st.success(f'+6h agreement: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — high confidence ({prob_diff:.0f}pp diff)')
+            elif prob_diff < 40:
+                st.warning(f'+6h divergence: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — moderate uncertainty ({prob_diff:.0f}pp diff)')
+            else:
+                st.error(f'+6h strong disagreement: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — high uncertainty ({prob_diff:.0f}pp diff)')
 
     st.divider()
 

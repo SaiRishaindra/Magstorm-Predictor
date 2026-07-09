@@ -54,20 +54,37 @@ can warn before a storm shows up in the geomagnetic indices themselves.
 **Features (14):** `Bz, Bt, By, speed, density, pressure, Bz_neg, VBs, dp_dt, hour_sin, hour_cos, Bz_3h,
 VBs_6h, speed_3h`
 
-**Lookback:** 24 hours. **Architecture:** LSTM. **Artifact:** `data/model_a.pt`. **Notebook:** `model_a.ipynb`.
+**Lookback:** 24 hours. **Architecture:** LSTM (two variants — see below). **Artifacts:**
+`data/model_a_classifier.pt` (primary), `data/model_a.pt` (secondary). **Notebook:** `model_a.ipynb`.
 
-**Statistics:**
+**Two output variants, both shown in the UI (Tier 1.3 of the roadmap):**
 
-| Horizon | MAE (nT) | RMSE (nT) | R² | Storm MAE (nT) |
-|---|---|---|---|---|
-| +6h | 12.9 | 18.8 | 0.166 | 40.2 |
-| +12h | 13.3 | 19.6 | 0.094 | 33.3 |
-| +24h | 14.1 | 21.1 | −0.053 | 23.9 |
+1. **Classifier (primary, validated)** — predicts P(Dst ≤ −50 nT) per horizon.
 
-> Much lower R² than Model B by design/necessity — it's solving a strictly harder problem (no current-state
-> Dst/Kp to anchor on). Negative R² at +24h means it's slightly worse than always predicting the mean at that
-> horizon; it exists to cross-check Model B's +6h forecast for early-warning agreement/disagreement, not as a
-> standalone accurate predictor at longer horizons.
+   | Horizon | AUC | Precision | Recall | F1 | Base rate |
+   |---|---|---|---|---|---|
+   | +6h | 0.897 | 14.2% | 68.5% | 0.236 | 3.28% |
+   | +12h | 0.837 | 10.9% | 64.0% | 0.186 | 3.28% |
+   | +24h | 0.730 | 7.3% | 55.9% | 0.129 | 3.28% |
+
+   Low precision is expected and by design given the ~3% storm base rate and the same
+   recall-over-precision philosophy already used in Model B (missing a real storm costs more
+   than a false alarm).
+
+2. **Regression (secondary, de-emphasized in the UI)** — predicts the Dst value itself.
+
+   | Horizon | MAE (nT) | RMSE (nT) | R² | Storm MAE (nT) |
+   |---|---|---|---|---|
+   | +6h | 9.0 | 13.4 | 0.534 | 27.3 |
+   | +12h | 10.1 | 15.6 | 0.369 | 26.4 |
+   | +24h | 11.5 | 17.8 | 0.179 | 20.3 |
+
+> **Both variants were originally trained on a corrupted OMNI2 parse** (By/Bz/density read the wrong
+> columns — the same bug found and fixed across this project). The regression variant's first measured
+> R² (0.166 / 0.094 / **−0.053**) looked like a hard ceiling on solar-wind-only Dst regression — it
+> wasn't; retraining on corrected data alone brought +24h R² from negative to **+0.179** and +6h from
+> 0.166 to **0.534**. The classifier reframe (built on the same corrected data) remains the more
+> reliable output — when the two disagree, trust the probability.
 
 ---
 

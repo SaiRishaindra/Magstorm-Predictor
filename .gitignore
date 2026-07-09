@@ -25,6 +25,9 @@ data/tec_cache
 data/tec_cache/
 *.part
 
+# Feasibility-test scratch data, not used by the app
+data/donki_cache/
+
 # Python cache
 __pycache__/
 *.pyc

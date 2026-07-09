@@ -38,9 +38,9 @@ from predictor_core import (
     DATA, DEVICE, FEATURE_COLS, HORIZONS, STORM_THRESHOLD,
     fetch_live_data, compute_forecast_track,
     load_model, load_ensemble_model, load_weighted_ensemble,
-    load_stratified_weighted_ensemble, load_model_a,
+    load_stratified_weighted_ensemble, load_model_a_classifier,
     run_prediction, run_ensemble_prediction, run_weighted_prediction,
-    run_stratified_weighted_prediction, run_model_a_prediction,
+    run_stratified_weighted_prediction, run_model_a_classifier_prediction,
     storm_probability, storm_label,
     compute_cme_outlook, compute_main_phase_outlook,
 )
@@ -199,17 +199,19 @@ def build_summary_and_chart():
         worst_dst, acc.get(f'+{HORIZONS[worst_idx]}h', {}).get('RMSE', 10.0)
     )
 
-    # Model A — early warning, best-effort (skip entirely if artifact missing)
-    early_6h, early_agree = None, None
-    if (DATA / 'model_a.pt').exists():
+    # Model A — early warning classifier, best-effort (skip entirely if artifact missing).
+    # Predicts P(storm, Dst <= model_a_threshold) per horizon -- not a Dst value (Tier 1.3
+    # reframe: the earlier Dst-regression version had negative R^2 at +24h).
+    early_6h_prob, early_agree = None, None
+    if (DATA / 'model_a_classifier.pt').exists():
         try:
-            model_a, scaler_Xa, scaler_ya, _ = load_model_a()
-            pred_a = run_model_a_prediction(model_a, scaler_Xa, scaler_ya, df)  # [+6h,+12h,+24h]
-            early_6h = float(pred_a[0])
+            model_a, scaler_Xa, model_a_threshold, _ = load_model_a_classifier()
+            prob_a = run_model_a_classifier_prediction(model_a, scaler_Xa, df)  # [+6h,+12h,+24h] probabilities
+            early_6h_prob = float(prob_a[0])
             b_6h = float(pred_dst[HORIZONS.index(6)])
-            early_agree = (early_6h <= STORM_THRESHOLD) == (b_6h <= STORM_THRESHOLD)
+            early_agree = (early_6h_prob >= 0.5) == (b_6h <= STORM_THRESHOLD)
         except Exception:
-            early_6h, early_agree = None, None
+            early_6h_prob, early_agree = None, None
 
     # CME outlook — base variant (matches app.py's sidebar default: X-ray toggle off)
     try:
@@ -265,7 +267,11 @@ def build_summary_and_chart():
         'storm_probability':   round(worst_prob / 100.0, 4),   # store as 0-1, not 0-100
         'worst_severity':      worst_label,
         'model_variant':       variant_name,
-        'early_warning_6h':    early_6h,
+        # BREAKING CHANGE (Tier 1.3 reframe): this field used to store a Dst value in nT
+        # (e.g. -30.5). It now stores a 0-1 storm PROBABILITY, matching storm_probability's
+        # convention. Any downstream consumer (the static site reading this Supabase table)
+        # must be updated to treat this as a probability, not a physical Dst value.
+        'early_warning_6h':    round(early_6h_prob, 4) if early_6h_prob is not None else None,
         'early_warning_agree': early_agree,
         'cme_outlook':         cme_outlook_text,
         'main_phase_status':   main_phase_text,
