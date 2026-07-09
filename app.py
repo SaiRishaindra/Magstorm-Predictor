@@ -1424,74 +1424,80 @@ with tab_replay:
 # TAB 3 — CME WATCH (every currently-tracked CME, not just the top banner pick)
 # ════════════════════════════════════════════════════════════════════════════════
 with tab_cme_watch:
-    st.markdown('#### 🛰️ All Currently Tracked CMEs')
-    st.caption(
-        f'Every halo/partial-halo CME detected in the last {CME_CANDIDATE_DAYS} days whose predicted arrival '
-        'window hasn\'t passed yet — not just the single highest-probability one shown in the banner. '
-        'Sorted by soonest predicted arrival.'
-    )
+    st.write('DEBUG: tab_cme_watch block reached')
     try:
+        st.markdown('#### 🛰️ All Currently Tracked CMEs')
+        st.caption(
+            f'Every halo/partial-halo CME detected in the last {CME_CANDIDATE_DAYS} days whose predicted arrival '
+            'window hasn\'t passed yet — not just the single highest-probability one shown in the banner. '
+            'Sorted by soonest predicted arrival.'
+        )
         watch_now = pd.Timestamp.now(tz='UTC')
         pending_cmes, _ = compute_cme_watchlist(watch_now, use_xray=USE_XRAY_CME)
-    except Exception as e:
-        pending_cmes = []
-        st.error(f'Could not fetch CME watchlist: {e}')
 
-    if not pending_cmes:
-        st.info('No Earth-directed CMEs currently pending arrival.')
-    else:
-        rows = []
-        for c in pending_cmes:
-            label, _ = storm_label(c['severity_dst'])
-            rows.append({
-                'Detected': c['cme_time'].strftime('%b %d, %H:%M UTC'),
-                'Likely Arrival': c['arrival_time'].strftime('%b %d, %H:%M UTC'),
-                '± Arrival Error': f'{c["arrival_mae_h"]:.0f}h',
-                'Storm Probability': f'{c["probability"]*100:.0f}%',
-                'Est. Severity (Dst)': f'{c["severity_dst"]:+.0f} nT',
-                'Category if it hits': label,
-            })
-        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
-        st.caption(
-            'Based on automated real-time CME detection (CACTus) — coarser than the offline-validated '
-            f'numbers; treat as directional, not precise. {"Includes" if USE_XRAY_CME else "Excludes"} X-ray '
-            'flare data. Once a CME\'s predicted arrival window passes, it moves to the Archive tab.'
-        )
+        if not pending_cmes:
+            st.info('No Earth-directed CMEs currently pending arrival.')
+        else:
+            rows = []
+            for c in pending_cmes:
+                label, _ = storm_label(c['severity_dst'])
+                rows.append({
+                    'Detected': c['cme_time'].strftime('%b %d, %H:%M UTC'),
+                    'Likely Arrival': c['arrival_time'].strftime('%b %d, %H:%M UTC'),
+                    '± Arrival Error': f'{c["arrival_mae_h"]:.0f}h',
+                    'Storm Probability': f'{c["probability"]*100:.0f}%',
+                    'Est. Severity (Dst)': f'{c["severity_dst"]:+.0f} nT',
+                    'Category if it hits': label,
+                })
+            st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
+            st.caption(
+                'Based on automated real-time CME detection (CACTus) — coarser than the offline-validated '
+                f'numbers; treat as directional, not precise. {"Includes" if USE_XRAY_CME else "Excludes"} X-ray '
+                'flare data. Once a CME\'s predicted arrival window passes, it moves to the Archive tab.'
+            )
+    except Exception as e:
+        st.write('DEBUG: exception caught in tab_cme_watch')
+        st.exception(e)
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 4 — ARCHIVE (storms that have resolved)
 # ════════════════════════════════════════════════════════════════════════════════
 with tab_archive:
-    st.markdown('#### 📁 Archive')
-    st.caption(
-        'Storms that have concluded — archived once observed Dst has peaked and started recovering. '
-        'Populated automatically from the Live Dashboard tab as storms resolve.'
-    )
-    archive_data = load_archive()
+    st.write('DEBUG: tab_archive block reached')
+    try:
+        st.markdown('#### 📁 Archive')
+        st.caption(
+            'Storms that have concluded — archived once observed Dst has peaked and started recovering. '
+            'Populated automatically from the Live Dashboard tab as storms resolve.'
+        )
+        archive_data = load_archive()
 
-    st.markdown('##### 🌩️ Archived Storms')
-    storms = archive_data.get('storms', [])
-    if not storms:
-        st.info('No resolved storms archived yet.')
-    else:
-        rows = []
-        for s in sorted(storms, key=lambda x: x['onset_time'], reverse=True):
-            label, _ = storm_label(s['intensity_dst'])
-            miss = abs(s['intensity_dst'] - s['predicted_intensity_dst'])
-            rec_time = s.get('recovery_time')
-            rows.append({
-                'Onset': pd.Timestamp(s['onset_time']).strftime('%b %d, %Y %H:%M UTC'),
-                'Onset Dst': f'{s["onset_dst"]:+.0f} nT',
-                'Peaked': pd.Timestamp(s['peak_time']).strftime('%b %d, %H:%M UTC'),
-                'Observed Peak': f'{s["intensity_dst"]:+.0f} nT',
-                'Category': label,
-                'Duration to Peak': f'{s["duration_h"]:.0f}h',
-                'Est. Recovery to Quiet': pd.Timestamp(rec_time).strftime('%b %d, %H:%M UTC') if rec_time else '—',
-                'Onset-Time Prediction': f'{s["predicted_intensity_dst"]:+.0f} nT',
-                'Prediction Miss': f'{miss:.0f} nT',
-            })
-        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
-    st.caption(
-        'These are the model\'s original predictions at time of archiving, not verified against what actually '
-        'happened — cross-check against the Storm Replay tab or records/ logs for ground truth.'
-    )
+        st.markdown('##### 🌩️ Archived Storms')
+        storms = archive_data.get('storms', [])
+        if not storms:
+            st.info('No resolved storms archived yet.')
+        else:
+            rows = []
+            for s in sorted(storms, key=lambda x: x['onset_time'], reverse=True):
+                label, _ = storm_label(s['intensity_dst'])
+                miss = abs(s['intensity_dst'] - s['predicted_intensity_dst'])
+                rec_time = s.get('recovery_time')
+                rows.append({
+                    'Onset': pd.Timestamp(s['onset_time']).strftime('%b %d, %Y %H:%M UTC'),
+                    'Onset Dst': f'{s["onset_dst"]:+.0f} nT',
+                    'Peaked': pd.Timestamp(s['peak_time']).strftime('%b %d, %H:%M UTC'),
+                    'Observed Peak': f'{s["intensity_dst"]:+.0f} nT',
+                    'Category': label,
+                    'Duration to Peak': f'{s["duration_h"]:.0f}h',
+                    'Est. Recovery to Quiet': pd.Timestamp(rec_time).strftime('%b %d, %H:%M UTC') if rec_time else '—',
+                    'Onset-Time Prediction': f'{s["predicted_intensity_dst"]:+.0f} nT',
+                    'Prediction Miss': f'{miss:.0f} nT',
+                })
+            st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
+        st.caption(
+            'These are the model\'s original predictions at time of archiving, not verified against what actually '
+            'happened — cross-check against the Storm Replay tab or records/ logs for ground truth.'
+        )
+    except Exception as e:
+        st.write('DEBUG: exception caught in tab_archive')
+        st.exception(e)
