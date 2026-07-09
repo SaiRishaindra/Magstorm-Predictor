@@ -75,9 +75,14 @@ def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
     meant for `fig.write_image(...)` (static PNG) rather than
     `st.plotly_chart(fig)` (interactive, in-browser)."""
     # kaleido's static-PNG export uses a stricter JSON serializer (orjson) than
-    # the browser renderer — it can't handle a plain list of pd.Timestamp
-    # objects, so build this as a proper DatetimeIndex instead.
-    forecast_times = pd.DatetimeIndex([now_time + pd.Timedelta(hours=h) for h in HORIZONS])
+    # the browser renderer — it chokes on pd.Timestamp / DatetimeIndex objects
+    # reaching the figure spec at all. Safest fix: convert every x-axis value
+    # to a plain ISO-format string before it's ever attached to a trace/shape;
+    # Plotly parses ISO strings back into dates fine for a date-type axis.
+    def iso(ts):
+        return pd.Timestamp(ts).isoformat()
+
+    forecast_times = [iso(now_time + pd.Timedelta(hours=h)) for h in HORIZONS]
 
     # ±1 RMSE confidence band (RMSE is a good proxy for ±1σ prediction spread)
     rmse_vals = [accuracy[f'+{h}h']['RMSE'] for h in HORIZONS]
@@ -85,7 +90,7 @@ def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
     lower = [float(p) - r for p, r in zip(pred_dst, rmse_vals)]
 
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=df.index, y=df['Dst'], name='Observed Dst',
+    fig.add_trace(go.Scatter(x=[iso(t) for t in df.index], y=df['Dst'], name='Observed Dst',
                              line=dict(color='#4fc3f7', width=2)))
 
     # Past forecasts — what the model predicted at each prior hour, plotted at
@@ -102,7 +107,7 @@ def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
                 continue
             target_times = target_times[mask]
             fig.add_trace(go.Scatter(
-                x=target_times, y=track_df[col][mask],
+                x=[iso(t) for t in target_times], y=track_df[col][mask],
                 name=f'Past +{h}h forecast',
                 mode='lines',
                 line=dict(color=_TRACK_COLORS.get(h, '#fbbf24'), width=1.3, dash='dot'),
@@ -110,10 +115,8 @@ def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
             ))
 
     # Confidence band — filled polygon upper→lower
-    # (DatetimeIndex.append, not `+`, since `+` on two DatetimeIndex objects
-    # means elementwise arithmetic, not concatenation)
     fig.add_trace(go.Scatter(
-        x=forecast_times.append(forecast_times[::-1]),
+        x=forecast_times + forecast_times[::-1],
         y=upper + lower[::-1],
         fill='toself',
         fillcolor='rgba(251,191,36,0.12)',
@@ -128,7 +131,15 @@ def chart_dst(df, pred_dst, now_time, accuracy, track_df=None):
                              marker=dict(size=10, color='#fbbf24')))
     fig.add_hline(y=-50,  line=dict(color='#f59e0b', dash='dot', width=1))
     fig.add_hline(y=-100, line=dict(color='#ef4444', dash='dot', width=1))
-    fig.add_vline(x=now_time.isoformat(), line=dict(color='white', dash='dash', width=1))
+    # add_vline() internally re-parses a date-axis x value into a pd.Timestamp
+    # before storing it in the figure spec (a known plotly/kaleido interaction
+    # issue), which reintroduces the same "Timestamp not JSON serializable"
+    # error even though we passed a string. add_shape() doesn't do that
+    # coercion, so use it directly for the same vertical "now" line instead.
+    now_iso = iso(now_time)
+    fig.add_shape(type='line', xref='x', yref='paper',
+                  x0=now_iso, x1=now_iso, y0=0, y1=1,
+                  line=dict(color='white', dash='dash', width=1))
     fig.update_layout(**make_layout('Dst Index — Observed & Forecast  (shaded = ±1σ)', 'Dst (nT)'))
     return fig
 
