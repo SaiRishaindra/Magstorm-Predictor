@@ -1410,21 +1410,23 @@ with tab_replay:
         except Exception:
             st.info('Accuracy summary will appear once data is loaded.')
 
-    # Animation loop
+    # Animation loop — uses st_autorefresh (schedules a future rerun) rather than
+    # time.sleep()+st.rerun() (which aborts script execution immediately, so any
+    # tab defined later in this file — CME Watch, Archive — would never render
+    # for as long as playback was active, since st.rerun() never returns).
     if st.session_state.replay_playing:
-        time.sleep(st.session_state.get('replay_speed_delay', 0.3))
+        delay_ms = int(st.session_state.get('replay_speed_delay', 0.3) * 1000)
+        st_autorefresh(interval=delay_ms, key='replay_autorefresh')
         new_step = st.session_state.replay_step + 1
         if new_step > max_step:
             st.session_state.replay_playing = False
         else:
             st.session_state.replay_step = new_step
-        st.rerun()
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 3 — CME WATCH (every currently-tracked CME, not just the top banner pick)
 # ════════════════════════════════════════════════════════════════════════════════
 with tab_cme_watch:
-    st.write('DEBUG: tab_cme_watch block reached')
     try:
         st.markdown('#### 🛰️ All Currently Tracked CMEs')
         st.caption(
@@ -1456,14 +1458,12 @@ with tab_cme_watch:
                 'flare data. Once a CME\'s predicted arrival window passes, it moves to the Archive tab.'
             )
     except Exception as e:
-        st.write('DEBUG: exception caught in tab_cme_watch')
         st.exception(e)
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 4 — ARCHIVE (storms that have resolved)
 # ════════════════════════════════════════════════════════════════════════════════
 with tab_archive:
-    st.write('DEBUG: tab_archive block reached')
     try:
         st.markdown('#### 📁 Archive')
         st.caption(
@@ -1499,5 +1499,4 @@ with tab_archive:
             'happened — cross-check against the Storm Replay tab or records/ logs for ground truth.'
         )
     except Exception as e:
-        st.write('DEBUG: exception caught in tab_archive')
         st.exception(e)
