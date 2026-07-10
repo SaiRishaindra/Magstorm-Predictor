@@ -721,471 +721,473 @@ tab_live, tab_replay, tab_cme_watch, tab_archive = st.tabs(
 # TAB 1 — LIVE DASHBOARD
 # ════════════════════════════════════════════════════════════════════════════════
 with tab_live:
-    # Triggers a script rerun every 5 minutes so fetch_live_data's cache
-    # (ttl=300s) actually gets re-hit — without this, the page only refreshes
-    # when a widget is interacted with, so data goes stale silently.
-    st_autorefresh(interval=300_000, key='live_data_autorefresh')
+    def _render_live_body():
+        # Triggers a script rerun every 5 minutes so fetch_live_data's cache
+        # (ttl=300s) actually gets re-hit — without this, the page only refreshes
+        # when a widget is interacted with, so data goes stale silently.
+        st_autorefresh(interval=300_000, key='live_data_autorefresh')
 
-    with st.spinner('Fetching live solar wind data from NOAA...'):
-        try:
-            df, data_meta = fetch_live_data()
-        except Exception as e:
-            st.error(f'Failed to fetch NOAA data: {e}')
-            st.stop()
+        with st.spinner('Fetching live solar wind data from NOAA...'):
+            try:
+                df, data_meta = fetch_live_data()
+            except Exception as e:
+                st.error(f'Failed to fetch NOAA data: {e}')
+                return
 
-    if len(df) < LOOKBACK:
-        st.error(f'Not enough data for prediction. Need {LOOKBACK} hours, got {len(df)}.')
-        st.stop()
+        if len(df) < LOOKBACK:
+            st.error(f'Not enough data for prediction. Need {LOOKBACK} hours, got {len(df)}.')
+            return
 
-    # df carries extra padding so the backtest track can cover the whole chart;
-    # df_display is the trimmed window actually shown on the charts.
-    display_cutoff = df.index[-1] - pd.Timedelta(hours=DISPLAY_HOURS)
-    df_display = df[df.index >= display_cutoff]
+        # df carries extra padding so the backtest track can cover the whole chart;
+        # df_display is the trimmed window actually shown on the charts.
+        display_cutoff = df.index[-1] - pd.Timedelta(hours=DISPLAY_HOURS)
+        df_display = df[df.index >= display_cutoff]
 
-    if USE_STRAT_WEIGHTED:
-        pred_dst = run_stratified_weighted_prediction(strat_weighted_model, scaler_X, scaler_y, df)
+        if USE_STRAT_WEIGHTED:
+            pred_dst = run_stratified_weighted_prediction(strat_weighted_model, scaler_X, scaler_y, df)
 
-        def _track_predict(window, current_dst):
-            X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
-            out = strat_weighted_model.predict(X_t, current_dst)
-            return scaler_y.inverse_transform(out.reshape(1, -1))[0]
-    elif USE_WEIGHTED:
-        pred_dst = run_weighted_prediction(weighted_model, scaler_X, scaler_y, df)
+            def _track_predict(window, current_dst):
+                X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
+                out = strat_weighted_model.predict(X_t, current_dst)
+                return scaler_y.inverse_transform(out.reshape(1, -1))[0]
+        elif USE_WEIGHTED:
+            pred_dst = run_weighted_prediction(weighted_model, scaler_X, scaler_y, df)
 
-        def _track_predict(window, current_dst):
-            X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
-            return scaler_y.inverse_transform(weighted_model.predict(X_t).reshape(1, -1))[0]
-    elif USE_ENSEMBLE:
-        pred_dst = run_ensemble_prediction(ensemble_model, scaler_X, scaler_y, df)
+            def _track_predict(window, current_dst):
+                X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
+                return scaler_y.inverse_transform(weighted_model.predict(X_t).reshape(1, -1))[0]
+        elif USE_ENSEMBLE:
+            pred_dst = run_ensemble_prediction(ensemble_model, scaler_X, scaler_y, df)
 
-        def _track_predict(window, current_dst):
-            X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
-            out = ensemble_model.predict(X_t, current_dst).cpu().numpy()
-            return scaler_y.inverse_transform(out)[0]
-    else:
-        pred_dst = run_prediction(model, scaler_X, scaler_y, df)
-
-        def _track_predict(window, current_dst):
-            X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
-            with torch.no_grad():
-                out = model(X_t).cpu().numpy()
-            return scaler_y.inverse_transform(out)[0]
-
-    track_df = compute_forecast_track(df, _track_predict)
-
-    # Model A — early warning (+6h/+12h/+24h) — P(storm, Dst <= model_a_threshold) is the
-    # primary, validated output. pred_early (a Dst value) is secondary/de-emphasized -- its
-    # own regression R² is weak (see load comment above) so it's shown smaller, not as the headline.
-    prob_early = None
-    if USE_MODEL_A and model_a is not None:
-        try:
-            prob_early = run_model_a_classifier_prediction(model_a, scaler_Xa, df)
-        except Exception:
-            prob_early = None
-
-    pred_early = None
-    if USE_MODEL_A and model_a_reg is not None:
-        try:
-            pred_early = run_model_a_prediction(model_a_reg, scaler_Xa_reg, scaler_ya_reg, df)
-        except Exception:
-            pred_early = None
-
-    now_time = df.index[-1]          # last row with a complete feature set — the model's forecast anchor
-    now_dst  = float(df['Dst'].iloc[-1])   # Dst as seen by the model at that anchor (may lag true_dst below)
-
-    # True freshest Dst, read straight off NOAA — independent of solar-wind feed staleness
-    true_dst_time  = data_meta['last_dst_time']
-    true_dst_value = data_meta['last_dst_value']
-    true_label, true_col = storm_label(true_dst_value)
-
-    sw_time = min(data_meta['last_mag_time'], data_meta['last_plasma_time'])
-    sw_lag  = data_meta['fetched_at'] - sw_time
-
-    st.caption(
-        f'Dst observed through: **{true_dst_time.strftime("%Y-%m-%d %H:%M UTC")}** '
-        f'· Model input (needs full solar-wind row) as of: **{now_time.strftime("%H:%M UTC")}** '
-        f'· Auto-refreshes every 5 minutes'
-    )
-    if sw_lag > pd.Timedelta(minutes=75):
-        st.warning(
-            f'NOAA\'s real-time solar wind feed (Bz / speed / density) hasn\'t updated since '
-            f'**{sw_time.strftime("%Y-%m-%d %H:%M UTC")}** ({sw_lag.total_seconds() / 3600:.1f}h ago). '
-            f'This is an upstream NOAA/DSCOVR outage — not a caching issue, the app is already reading '
-            f'the live 1-minute feed and there is simply nothing newer published yet. '
-            f'The forecast below is anchored on the last complete reading ({now_time.strftime("%H:%M UTC")}); '
-            f'Dst itself is current.',
-            icon='⚠️',
-        )
-
-    # ── Storm Alert Banner ────────────────────────────────────────────────────
-    worst_idx = int(np.argmin(pred_dst))
-    worst_dst = float(pred_dst[worst_idx])
-    worst_h   = HORIZONS[worst_idx]
-
-    # Probability of storm (Dst <= STORM_THRESHOLD) at each forecast horizon
-    prob_dst  = [
-        storm_probability(dst, ACCURACY_ACTIVE.get(f'+{h}h', {}).get('RMSE', 10.0))
-        for h, dst in zip(HORIZONS, pred_dst)
-    ]
-    prob_line = ' &nbsp;·&nbsp; '.join(f'+{h}h: <b>{p:.0f}%</b>' for h, p in zip(HORIZONS, prob_dst))
-
-    # Multi-day CME outlook — separate model, separate data source (LASCO
-    # coronagraph catalog), folded into the same banner rather than a new one.
-    try:
-        cme_outlook = compute_cme_outlook(now_time, use_xray=USE_XRAY_CME)
-    except Exception:
-        cme_outlook = None
-
-    try:
-        append_record_entry(now_time, df)
-    except Exception:
-        pass  # record-keeping is best-effort — never break the dashboard over a disk/serialization issue
-
-    if cme_outlook:
-        co = cme_outlook
-        co_label, co_color = storm_label(co['severity_dst'])
-        cme_line = (
-            f'<div style="font-size:13px;color:#a78bfa;margin-top:4px;">'
-            f'🛰️ CME outlook: detected <b>{co["cme_time"].strftime("%b %d, %H:%M UTC")}</b> '
-            f'&nbsp;|&nbsp; likely arrival <b>{co["arrival_time"].strftime("%b %d, %H:%M UTC")}</b> '
-            f'(±{co["arrival_mae_h"]:.0f}h) &nbsp;|&nbsp; '
-            f'<b>{co["probability"]*100:.0f}%</b> chance of storm (vs ~25% average for this CME type) '
-            f'&nbsp;|&nbsp; if it hits: est. <b style="color:{co_color};">{co["severity_dst"]:+.0f} nT</b> '
-            f'({co_label})'
-            f'<div style="font-size:11px;color:#6b7280;">Based on automated real-time CME detection '
-            f'(CACTus) — coarser than the offline-validated numbers; treat as directional, not precise. '
-            f'{"Includes X-ray flare data." if USE_XRAY_CME else "X-ray flare data not included."}</div>'
-            f'</div>'
-        )
-    else:
-        cme_line = (
-            '<div style="font-size:13px;color:#6b7280;margin-top:4px;">'
-            '🛰️ CME outlook: no Earth-directed CME currently pending arrival'
-            '</div>'
-        )
-
-    # Main-phase outlook — only appears once an initial-phase shock has actually
-    # been detected in the live data (separate model, docs/MAIN_PHASE.md).
-    try:
-        mp = compute_main_phase_outlook(df)
-    except Exception:
-        mp = None
-
-    try:
-        _, expired_cmes = compute_cme_watchlist(now_time, use_xray=USE_XRAY_CME)
-        archive_resolved_events(mp, expired_cmes)
-    except Exception:
-        pass  # archiving is best-effort — never break the dashboard over a disk/serialization issue
-
-    # Once a storm has resolved (peaked + observed recovery) it's now in the
-    # Archive tab — keep showing "recovering" for a short grace period on the
-    # live banner, then drop it from the banner entirely rather than let it
-    # linger for the full 72h onset-lookback window.
-    mp_recovered_stale = (
-        mp is not None and mp['resolved_from_data']
-        and (now_time - mp['peak_time']).total_seconds() / 3600 > MP_ARCHIVE_GRACE_H
-    )
-    if mp_recovered_stale:
-        mp = None
-
-    if mp:
-        mp_label, mp_color = storm_label(mp['intensity_dst'])
-        if mp['resolved_from_data']:
-            # Observed Dst already bottomed out and is recovering — trust that
-            # over the original one-shot prediction rather than keep asserting
-            # a future peak the live data has already contradicted. Still show
-            # what the model had originally called at onset, for comparison.
-            miss = abs(mp['intensity_dst'] - mp['predicted_intensity_dst'])
-            recovery_note = ''
-            if mp.get('recovery'):
-                rec = mp['recovery']
-                recovery_note = (
-                    f' &nbsp;|&nbsp; est. recovery to quiet <b>{rec["recovery_time"].strftime("%b %d, %H:%M UTC")}</b> '
-                    f'(±{rec["recovery_mae_h"]:.0f}h)'
-                )
-            timing = (f'peaked <b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> (observed) — now recovering{recovery_note}'
-                      f'<div style="font-size:12px;color:#8b949e;margin-top:2px;">'
-                      f'onset-time prediction: <b>{mp["predicted_intensity_dst"]:+.0f} nT</b> '
-                      f'by {mp["predicted_peak_time"].strftime("%b %d, %H:%M UTC")} '
-                      f'&nbsp;→&nbsp; observed <b>{mp["intensity_dst"]:+.0f} nT</b> '
-                      f'<span style="color:#6b7280;">(off by {miss:.0f} nT vs ±{mp["intensity_mae"]:.0f} typical)</span>'
-                      f'</div>')
-            verb, value_note = 'peaked at', ''
+            def _track_predict(window, current_dst):
+                X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
+                out = ensemble_model.predict(X_t, current_dst).cpu().numpy()
+                return scaler_y.inverse_transform(out)[0]
         else:
-            # Tier 1.1: per-group conformal interval when its measured empirical coverage is
-            # trustworthy; otherwise fall back to the flat global MAE, marked low-confidence
-            # rather than implying a precision the small calibration sample can't back up.
-            conf = mp.get('conformal')
-            if conf and conf.get('reliable'):
-                intensity_note = f' (±{conf["intensity_q80"]:.0f}, 80% interval)'
-                duration_note = f'±{conf["duration_q80"]:.0f}h'
-            elif conf:
-                intensity_note = f' (±{conf["intensity_q80"]:.0f}, low-confidence — few similar storms in training)'
-                duration_note = f'±{conf["duration_q80"]:.0f}h (low-confidence)'
-            else:
-                intensity_note = f' (±{mp["intensity_mae"]:.0f})'
-                duration_note = f'±{mp["duration_mae"]:.0f}h'
+            pred_dst = run_prediction(model, scaler_X, scaler_y, df)
 
-            if mp['peak_passed']:
-                timing = f'predicted peak (<b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b>) likely already passed'
-            else:
-                hrs_to_peak = (mp['peak_time'] - now_time).total_seconds() / 3600
-                timing = (f'peak in ~<b>{hrs_to_peak:.0f}h</b> '
-                          f'(<b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> {duration_note})')
-            verb, value_note = 'expected', intensity_note
-        resolved_note = (
-            " Peak value shown is observed (actual); the model's original onset-time "
-            "prediction is shown alongside it for comparison."
-        ) if mp["resolved_from_data"] else ""
-        mp_line = (
-            f'<div style="font-size:13px;color:#f59e0b;margin-top:4px;">'
-            f'🌩️ Main-phase outlook: storm onset detected <b>{mp["onset_time"].strftime("%b %d, %H:%M UTC")}</b> '
-            f'(Dst {mp["onset_dst"]:+.0f} nT, {mp["onset_drop_rate"]:+.0f} nT/h) &nbsp;|&nbsp; '
-            f'{verb} <b style="color:{mp_color};">{mp_label}</b> peak '
-            f'<b style="color:{mp_color};">{mp["intensity_dst"]:+.0f} nT</b>{value_note} '
-            f'&nbsp;|&nbsp; {timing}'
-            f'<div style="font-size:11px;color:#6b7280;">Fires once a storm main phase begins — predicts how deep/long '
-            f'it will get. AE imputed (no live feed).'
-            f'{resolved_note}</div>'
-            f'</div>'
+            def _track_predict(window, current_dst):
+                X_t = torch.FloatTensor(scaler_X.transform(window)).unsqueeze(0).to(DEVICE)
+                with torch.no_grad():
+                    out = model(X_t).cpu().numpy()
+                return scaler_y.inverse_transform(out)[0]
+
+        track_df = compute_forecast_track(df, _track_predict)
+
+        # Model A — early warning (+6h/+12h/+24h) — P(storm, Dst <= model_a_threshold) is the
+        # primary, validated output. pred_early (a Dst value) is secondary/de-emphasized -- its
+        # own regression R² is weak (see load comment above) so it's shown smaller, not as the headline.
+        prob_early = None
+        if USE_MODEL_A and model_a is not None:
+            try:
+                prob_early = run_model_a_classifier_prediction(model_a, scaler_Xa, df)
+            except Exception:
+                prob_early = None
+
+        pred_early = None
+        if USE_MODEL_A and model_a_reg is not None:
+            try:
+                pred_early = run_model_a_prediction(model_a_reg, scaler_Xa_reg, scaler_ya_reg, df)
+            except Exception:
+                pred_early = None
+
+        now_time = df.index[-1]          # last row with a complete feature set — the model's forecast anchor
+        now_dst  = float(df['Dst'].iloc[-1])   # Dst as seen by the model at that anchor (may lag true_dst below)
+
+        # True freshest Dst, read straight off NOAA — independent of solar-wind feed staleness
+        true_dst_time  = data_meta['last_dst_time']
+        true_dst_value = data_meta['last_dst_value']
+        true_label, true_col = storm_label(true_dst_value)
+
+        sw_time = min(data_meta['last_mag_time'], data_meta['last_plasma_time'])
+        sw_lag  = data_meta['fetched_at'] - sw_time
+
+        st.caption(
+            f'Dst observed through: **{true_dst_time.strftime("%Y-%m-%d %H:%M UTC")}** '
+            f'· Model input (needs full solar-wind row) as of: **{now_time.strftime("%H:%M UTC")}** '
+            f'· Auto-refreshes every 5 minutes'
         )
-    else:
-        mp_line = ''
+        if sw_lag > pd.Timedelta(minutes=75):
+            st.warning(
+                f'NOAA\'s real-time solar wind feed (Bz / speed / density) hasn\'t updated since '
+                f'**{sw_time.strftime("%Y-%m-%d %H:%M UTC")}** ({sw_lag.total_seconds() / 3600:.1f}h ago). '
+                f'This is an upstream NOAA/DSCOVR outage — not a caching issue, the app is already reading '
+                f'the live 1-minute feed and there is simply nothing newer published yet. '
+                f'The forecast below is anchored on the last complete reading ({now_time.strftime("%H:%M UTC")}); '
+                f'Dst itself is current.',
+                icon='⚠️',
+            )
 
-    if worst_dst <= -200:
-        alert_icon, alert_title = '🚨', 'EXTREME STORM ALERT'
-    elif worst_dst <= -100:
-        alert_icon, alert_title = '⚠️', 'INTENSE STORM WARNING'
-    elif worst_dst <= -30:
-        alert_icon, alert_title = '⚡', 'STORM WATCH'
-    else:
-        alert_icon, alert_title = None, None
+        # ── Storm Alert Banner ────────────────────────────────────────────────────
+        worst_idx = int(np.argmin(pred_dst))
+        worst_dst = float(pred_dst[worst_idx])
+        worst_h   = HORIZONS[worst_idx]
 
-    if alert_title:
-        alert_label, alert_color = storm_label(worst_dst)
-        eta_time   = now_time + pd.Timedelta(hours=worst_h)
-        worst_prob = prob_dst[worst_idx]
-        st.markdown(
-            f'<div style="background:{alert_color}18;border:2px solid {alert_color};'
-            f'border-radius:10px;padding:16px 20px;margin-bottom:16px;">'
-            f'<div style="font-size:20px;font-weight:bold;color:{alert_color};">'
-            f'{alert_icon} {alert_title}</div>'
-            f'<div style="font-size:14px;color:#e6edf3;margin-top:6px;">'
-            f'Model forecasts <b style="color:{alert_color};">{alert_label}</b> conditions '
-            f'(<b>{worst_dst:+.0f} nT</b>) at <b>+{worst_h}h</b> '
-            f'— estimated <b>{eta_time.strftime("%H:%M UTC")}</b> &nbsp;|&nbsp; '
-            f'<b style="color:{alert_color};">{worst_prob:.0f}%</b> probability of storm '
-            f'(Dst ≤ {STORM_THRESHOLD:.0f} nT)'
-            f'</div>'
-            f'<div style="font-size:13px;color:#8b949e;margin-top:4px;">P(storm): {prob_line}</div>'
-            f'{cme_line}'
-            f'{mp_line}'
-            f'</div>',
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown(
-            '<div style="background:#4ade8018;border:1px solid #4ade80;'
-            'border-radius:10px;padding:12px 20px;margin-bottom:16px;">'
-            '<span style="color:#4ade80;font-weight:bold;">✅ Quiet Conditions</span>'
-            '<span style="color:#8b949e;font-size:14px;margin-left:12px;">'
-            'No storm forecast in the next 6 hours.</span>'
-            f'<div style="font-size:13px;color:#8b949e;margin-top:6px;">P(storm): {prob_line}</div>'
-            f'{cme_line}'
-            f'{mp_line}'
-            '</div>',
-            unsafe_allow_html=True,
-        )
+        # Probability of storm (Dst <= STORM_THRESHOLD) at each forecast horizon
+        prob_dst  = [
+            storm_probability(dst, ACCURACY_ACTIVE.get(f'+{h}h', {}).get('RMSE', 10.0))
+            for h, dst in zip(HORIZONS, pred_dst)
+        ]
+        prob_line = ' &nbsp;·&nbsp; '.join(f'+{h}h: <b>{p:.0f}%</b>' for h, p in zip(HORIZONS, prob_dst))
 
-    # ── Model A early warning banner ──────────────────────────────────────────
-    # Model A predicts P(storm, Dst <= model_a_threshold) per horizon -- not a Dst value
-    # (see predictor_core.py's EarlyWarnClassifierEnsemble docstring for why this replaced
-    # the earlier Dst-regression version).
-    if prob_early is not None:
-        worst_early_idx = int(np.argmax(prob_early))
-        worst_early_prob = float(prob_early[worst_early_idx])
-        worst_early_h    = HORIZONS_A[worst_early_idx]
-        prob_line_a = ' · '.join(f'+{h}h: {p*100:.0f}%' for h, p in zip(HORIZONS_A, prob_early))
+        # Multi-day CME outlook — separate model, separate data source (LASCO
+        # coronagraph catalog), folded into the same banner rather than a new one.
+        try:
+            cme_outlook = compute_cme_outlook(now_time, use_xray=USE_XRAY_CME)
+        except Exception:
+            cme_outlook = None
 
-        if worst_early_prob >= 0.5:
-            ew_time = now_time + pd.Timedelta(hours=worst_early_h)
-            st.markdown(
-                f'<div style="background:#a78bfa18;border:2px solid #a78bfa;'
-                f'border-radius:10px;padding:14px 20px;margin-bottom:12px;">'
-                f'<div style="font-size:16px;font-weight:bold;color:#a78bfa;">'
-                f'🔭 EARLY WARNING — Model A (solar wind only)</div>'
-                f'<div style="font-size:14px;color:#e6edf3;margin-top:6px;">'
-                f'<b style="color:#a78bfa;">{worst_early_prob*100:.0f}%</b> probability of storm '
-                f'(Dst ≤ {model_a_threshold:.0f} nT) at <b>+{worst_early_h}h</b> '
-                f'— estimated <b>{ew_time.strftime("%H:%M UTC")}</b> &nbsp;|&nbsp; '
-                f'P(storm): {prob_line_a}'
-                f'</div></div>',
-                unsafe_allow_html=True,
+        try:
+            append_record_entry(now_time, df)
+        except Exception:
+            pass  # record-keeping is best-effort — never break the dashboard over a disk/serialization issue
+
+        if cme_outlook:
+            co = cme_outlook
+            co_label, co_color = storm_label(co['severity_dst'])
+            cme_line = (
+                f'<div style="font-size:13px;color:#a78bfa;margin-top:4px;">'
+                f'🛰️ CME outlook: detected <b>{co["cme_time"].strftime("%b %d, %H:%M UTC")}</b> '
+                f'&nbsp;|&nbsp; likely arrival <b>{co["arrival_time"].strftime("%b %d, %H:%M UTC")}</b> '
+                f'(±{co["arrival_mae_h"]:.0f}h) &nbsp;|&nbsp; '
+                f'<b>{co["probability"]*100:.0f}%</b> chance of storm (vs ~25% average for this CME type) '
+                f'&nbsp;|&nbsp; if it hits: est. <b style="color:{co_color};">{co["severity_dst"]:+.0f} nT</b> '
+                f'({co_label})'
+                f'<div style="font-size:11px;color:#6b7280;">Based on automated real-time CME detection '
+                f'(CACTus) — coarser than the offline-validated numbers; treat as directional, not precise. '
+                f'{"Includes X-ray flare data." if USE_XRAY_CME else "X-ray flare data not included."}</div>'
+                f'</div>'
             )
         else:
-            st.markdown(
-                '<div style="background:#a78bfa0e;border:1px solid #a78bfa44;'
-                'border-radius:10px;padding:10px 20px;margin-bottom:12px;">'
-                '<span style="color:#a78bfa;font-weight:bold;">🔭 Early Warning (Model A)</span>'
-                f'<span style="color:#8b949e;font-size:14px;margin-left:12px;">'
-                f'No significant storm probability in next 24h &nbsp;|&nbsp; '
-                f'P(storm): {prob_line_a}'
-                f'</span></div>',
-                unsafe_allow_html=True,
+            cme_line = (
+                '<div style="font-size:13px;color:#6b7280;margin-top:4px;">'
+                '🛰️ CME outlook: no Earth-directed CME currently pending arrival'
+                '</div>'
             )
 
-    st.subheader('Current Conditions')
-    c1, c2, c3, c4, c5 = st.columns(5)
+        # Main-phase outlook — only appears once an initial-phase shock has actually
+        # been detected in the live data (separate model, docs/MAIN_PHASE.md).
+        try:
+            mp = compute_main_phase_outlook(df)
+        except Exception:
+            mp = None
 
-    with c1:
-        st.metric('Dst (now)', f'{true_dst_value:+.0f} nT',
-                   help=f'Disturbance Storm Time index — observed {true_dst_time.strftime("%H:%M UTC")}')
-        _kp_med, _kp_p10, _kp_p90 = expected_kp(true_dst_value)
-        st.markdown(
-            f'<div class="storm-badge" style="background:{true_col}22;color:{true_col};border:1px solid {true_col}">{true_label}</div>'
-            f'<div style="font-size:12px;color:#8b949e;margin-top:4px;" '
-            f'title="Empirical Kp distribution at this Dst level, from OMNI2 1963-2026 (not a formula)">'
-            f'~Kp {_kp_med:.1f} <span style="color:#6b7280;">({_kp_p10:.1f}–{_kp_p90:.1f})</span></div>',
-            unsafe_allow_html=True,
+        try:
+            _, expired_cmes = compute_cme_watchlist(now_time, use_xray=USE_XRAY_CME)
+            archive_resolved_events(mp, expired_cmes)
+        except Exception:
+            pass  # archiving is best-effort — never break the dashboard over a disk/serialization issue
+
+        # Once a storm has resolved (peaked + observed recovery) it's now in the
+        # Archive tab — keep showing "recovering" for a short grace period on the
+        # live banner, then drop it from the banner entirely rather than let it
+        # linger for the full 72h onset-lookback window.
+        mp_recovered_stale = (
+            mp is not None and mp['resolved_from_data']
+            and (now_time - mp['peak_time']).total_seconds() / 3600 > MP_ARCHIVE_GRACE_H
         )
+        if mp_recovered_stale:
+            mp = None
 
-    with c2:
-        bz_now = float(df['Bz'].iloc[-1])
-        st.metric('IMF Bz', f'{bz_now:+.1f} nT', help='Negative = southward = storm driver')
-
-    with c3:
-        spd_now = float(df['speed'].iloc[-1])
-        st.metric('SW Speed', f'{spd_now:.0f} km/s')
-
-    with c4:
-        den_now = float(df['density'].iloc[-1])
-        st.metric('SW Density', f'{den_now:.1f} n/cc')
-
-    with c5:
-        vbs_now = float(df['VBs'].iloc[-1])
-        vbs_label = 'Active' if vbs_now > 1.0 else 'Quiet'
-        vbs_str = f'{vbs_now:.3f} mV/m' if vbs_now >= 0.001 else f'{vbs_now:.2e} mV/m'
-        st.metric('VBs', vbs_str, delta=vbs_label,
-                  help='Solar wind-magnetosphere coupling. >1 mV/m = active driving')
-
-    st.divider()
-
-    # ── Model B short-term forecast ───────────────────────────────────────────
-    st.subheader('Dst Forecast — Model B  (+1h / +3h / +6h)')
-    f1, f2, f3 = st.columns(3)
-
-    for col, h, dst, prob in zip([f1, f2, f3], HORIZONS, pred_dst, prob_dst):
-        label, color = storm_label(dst)
-        kp_med, kp_p10, kp_p90 = expected_kp(dst)
-        with col:
-            st.metric(f'+{h}h', f'{dst:+.0f} nT')
-            st.markdown(
-                f'<div class="storm-badge" style="background:{color}22;color:{color};border:1px solid {color}">'
-                f'{label}</div>'
-                f'<div style="font-size:12px;color:#8b949e;margin-top:4px;" '
-                f'title="Empirical Kp distribution at this Dst level, from OMNI2 1963-2026 (not a formula)">'
-                f'~Kp {kp_med:.1f} <span style="color:#6b7280;">({kp_p10:.1f}–{kp_p90:.1f})</span></div>'
-                f'<div style="font-size:10px;color:#6b7280;margin-top:3px;">'
-                f'P(storm, Dst ≤ {STORM_THRESHOLD:.0f} nT): {prob:.0f}%</div>',
-                unsafe_allow_html=True,
-            )
-
-    # ── Model A early warning forecast ────────────────────────────────────────
-    # Shows both: the Dst forecast (pred_early) as the headline metric like Model B's
-    # cards, and P(storm) (prob_early -- the actually-validated output, AUC 0.90/0.84/0.73)
-    # as a small de-emphasized line underneath. pred_early's own regression R² is weak
-    # (negative at +24h -- docs/ROADMAP.md Tier 1.3), so it's shown softer/smaller, matching
-    # how it's already caveated in the sidebar toggle's help text.
-    if prob_early is not None:
-        st.subheader('Early Warning — Model A  (+6h / +12h / +24h)')
-        e1, e2, e3 = st.columns(3)
-        for col, h, p in zip([e1, e2, e3], HORIZONS_A, prob_early):
-            dst_val = pred_early[HORIZONS_A.index(h)] if pred_early is not None else None
-            if dst_val is not None:
-                label, color = storm_label(dst_val)
+        if mp:
+            mp_label, mp_color = storm_label(mp['intensity_dst'])
+            if mp['resolved_from_data']:
+                # Observed Dst already bottomed out and is recovering — trust that
+                # over the original one-shot prediction rather than keep asserting
+                # a future peak the live data has already contradicted. Still show
+                # what the model had originally called at onset, for comparison.
+                miss = abs(mp['intensity_dst'] - mp['predicted_intensity_dst'])
+                recovery_note = ''
+                if mp.get('recovery'):
+                    rec = mp['recovery']
+                    recovery_note = (
+                        f' &nbsp;|&nbsp; est. recovery to quiet <b>{rec["recovery_time"].strftime("%b %d, %H:%M UTC")}</b> '
+                        f'(±{rec["recovery_mae_h"]:.0f}h)'
+                    )
+                timing = (f'peaked <b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> (observed) — now recovering{recovery_note}'
+                          f'<div style="font-size:12px;color:#8b949e;margin-top:2px;">'
+                          f'onset-time prediction: <b>{mp["predicted_intensity_dst"]:+.0f} nT</b> '
+                          f'by {mp["predicted_peak_time"].strftime("%b %d, %H:%M UTC")} '
+                          f'&nbsp;→&nbsp; observed <b>{mp["intensity_dst"]:+.0f} nT</b> '
+                          f'<span style="color:#6b7280;">(off by {miss:.0f} nT vs ±{mp["intensity_mae"]:.0f} typical)</span>'
+                          f'</div>')
+                verb, value_note = 'peaked at', ''
             else:
-                label = 'Storm likely' if p >= 0.5 else 'Quiet likely'
-                color = '#f87171' if p >= 0.5 else '#4ade80'
-            with col:
-                if dst_val is not None:
-                    st.metric(f'+{h}h', f'{dst_val:+.0f} nT')
+                # Tier 1.1: per-group conformal interval when its measured empirical coverage is
+                # trustworthy; otherwise fall back to the flat global MAE, marked low-confidence
+                # rather than implying a precision the small calibration sample can't back up.
+                conf = mp.get('conformal')
+                if conf and conf.get('reliable'):
+                    intensity_note = f' (±{conf["intensity_q80"]:.0f}, 80% interval)'
+                    duration_note = f'±{conf["duration_q80"]:.0f}h'
+                elif conf:
+                    intensity_note = f' (±{conf["intensity_q80"]:.0f}, low-confidence — few similar storms in training)'
+                    duration_note = f'±{conf["duration_q80"]:.0f}h (low-confidence)'
                 else:
-                    st.metric(f'+{h}h', f'{p*100:.0f}%')
+                    intensity_note = f' (±{mp["intensity_mae"]:.0f})'
+                    duration_note = f'±{mp["duration_mae"]:.0f}h'
+
+                if mp['peak_passed']:
+                    timing = f'predicted peak (<b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b>) likely already passed'
+                else:
+                    hrs_to_peak = (mp['peak_time'] - now_time).total_seconds() / 3600
+                    timing = (f'peak in ~<b>{hrs_to_peak:.0f}h</b> '
+                              f'(<b>{mp["peak_time"].strftime("%b %d, %H:%M UTC")}</b> {duration_note})')
+                verb, value_note = 'expected', intensity_note
+            resolved_note = (
+                " Peak value shown is observed (actual); the model's original onset-time "
+                "prediction is shown alongside it for comparison."
+            ) if mp["resolved_from_data"] else ""
+            mp_line = (
+                f'<div style="font-size:13px;color:#f59e0b;margin-top:4px;">'
+                f'🌩️ Main-phase outlook: storm onset detected <b>{mp["onset_time"].strftime("%b %d, %H:%M UTC")}</b> '
+                f'(Dst {mp["onset_dst"]:+.0f} nT, {mp["onset_drop_rate"]:+.0f} nT/h) &nbsp;|&nbsp; '
+                f'{verb} <b style="color:{mp_color};">{mp_label}</b> peak '
+                f'<b style="color:{mp_color};">{mp["intensity_dst"]:+.0f} nT</b>{value_note} '
+                f'&nbsp;|&nbsp; {timing}'
+                f'<div style="font-size:11px;color:#6b7280;">Fires once a storm main phase begins — predicts how deep/long '
+                f'it will get. AE imputed (no live feed).'
+                f'{resolved_note}</div>'
+                f'</div>'
+            )
+        else:
+            mp_line = ''
+
+        if worst_dst <= -200:
+            alert_icon, alert_title = '🚨', 'EXTREME STORM ALERT'
+        elif worst_dst <= -100:
+            alert_icon, alert_title = '⚠️', 'INTENSE STORM WARNING'
+        elif worst_dst <= -30:
+            alert_icon, alert_title = '⚡', 'STORM WATCH'
+        else:
+            alert_icon, alert_title = None, None
+
+        if alert_title:
+            alert_label, alert_color = storm_label(worst_dst)
+            eta_time   = now_time + pd.Timedelta(hours=worst_h)
+            worst_prob = prob_dst[worst_idx]
+            st.markdown(
+                f'<div style="background:{alert_color}18;border:2px solid {alert_color};'
+                f'border-radius:10px;padding:16px 20px;margin-bottom:16px;">'
+                f'<div style="font-size:20px;font-weight:bold;color:{alert_color};">'
+                f'{alert_icon} {alert_title}</div>'
+                f'<div style="font-size:14px;color:#e6edf3;margin-top:6px;">'
+                f'Model forecasts <b style="color:{alert_color};">{alert_label}</b> conditions '
+                f'(<b>{worst_dst:+.0f} nT</b>) at <b>+{worst_h}h</b> '
+                f'— estimated <b>{eta_time.strftime("%H:%M UTC")}</b> &nbsp;|&nbsp; '
+                f'<b style="color:{alert_color};">{worst_prob:.0f}%</b> probability of storm '
+                f'(Dst ≤ {STORM_THRESHOLD:.0f} nT)'
+                f'</div>'
+                f'<div style="font-size:13px;color:#8b949e;margin-top:4px;">P(storm): {prob_line}</div>'
+                f'{cme_line}'
+                f'{mp_line}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div style="background:#4ade8018;border:1px solid #4ade80;'
+                'border-radius:10px;padding:12px 20px;margin-bottom:16px;">'
+                '<span style="color:#4ade80;font-weight:bold;">✅ Quiet Conditions</span>'
+                '<span style="color:#8b949e;font-size:14px;margin-left:12px;">'
+                'No storm forecast in the next 6 hours.</span>'
+                f'<div style="font-size:13px;color:#8b949e;margin-top:6px;">P(storm): {prob_line}</div>'
+                f'{cme_line}'
+                f'{mp_line}'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+
+        # ── Model A early warning banner ──────────────────────────────────────────
+        # Model A predicts P(storm, Dst <= model_a_threshold) per horizon -- not a Dst value
+        # (see predictor_core.py's EarlyWarnClassifierEnsemble docstring for why this replaced
+        # the earlier Dst-regression version).
+        if prob_early is not None:
+            worst_early_idx = int(np.argmax(prob_early))
+            worst_early_prob = float(prob_early[worst_early_idx])
+            worst_early_h    = HORIZONS_A[worst_early_idx]
+            prob_line_a = ' · '.join(f'+{h}h: {p*100:.0f}%' for h, p in zip(HORIZONS_A, prob_early))
+
+            if worst_early_prob >= 0.5:
+                ew_time = now_time + pd.Timedelta(hours=worst_early_h)
                 st.markdown(
-                    f'<div class="storm-badge" style="background:{color}22;color:{color};'
-                    f'border:1px solid {color};opacity:0.85">{label}</div>'
-                    f'<div style="font-size:10px;color:#6b7280;margin-top:3px;">'
-                    f'P(storm, Dst ≤ {model_a_threshold:.0f} nT): {p*100:.0f}%</div>',
+                    f'<div style="background:#a78bfa18;border:2px solid #a78bfa;'
+                    f'border-radius:10px;padding:14px 20px;margin-bottom:12px;">'
+                    f'<div style="font-size:16px;font-weight:bold;color:#a78bfa;">'
+                    f'🔭 EARLY WARNING — Model A (solar wind only)</div>'
+                    f'<div style="font-size:14px;color:#e6edf3;margin-top:6px;">'
+                    f'<b style="color:#a78bfa;">{worst_early_prob*100:.0f}%</b> probability of storm '
+                    f'(Dst ≤ {model_a_threshold:.0f} nT) at <b>+{worst_early_h}h</b> '
+                    f'— estimated <b>{ew_time.strftime("%H:%M UTC")}</b> &nbsp;|&nbsp; '
+                    f'P(storm): {prob_line_a}'
+                    f'</div></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div style="background:#a78bfa0e;border:1px solid #a78bfa44;'
+                    'border-radius:10px;padding:10px 20px;margin-bottom:12px;">'
+                    '<span style="color:#a78bfa;font-weight:bold;">🔭 Early Warning (Model A)</span>'
+                    f'<span style="color:#8b949e;font-size:14px;margin-left:12px;">'
+                    f'No significant storm probability in next 24h &nbsp;|&nbsp; '
+                    f'P(storm): {prob_line_a}'
+                    f'</span></div>',
                     unsafe_allow_html=True,
                 )
 
-        # +6h agreement check — compare Model A's P(storm) against Model B's storm_probability
-        # at the matching horizon (both are now probabilities, not a Dst-nT difference).
-        b_prob_6h = float(prob_dst[HORIZONS.index(6)]) if 6 in HORIZONS else None
-        a_prob_6h = float(prob_early[0]) * 100
-        if b_prob_6h is not None:
-            prob_diff = abs(a_prob_6h - b_prob_6h)
-            if prob_diff < 15:
-                st.success(f'+6h agreement: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — high confidence ({prob_diff:.0f}pp diff)')
-            elif prob_diff < 40:
-                st.warning(f'+6h divergence: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — moderate uncertainty ({prob_diff:.0f}pp diff)')
-            else:
-                st.error(f'+6h strong disagreement: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — high uncertainty ({prob_diff:.0f}pp diff)')
+        st.subheader('Current Conditions')
+        c1, c2, c3, c4, c5 = st.columns(5)
 
-    st.divider()
+        with c1:
+            st.metric('Dst (now)', f'{true_dst_value:+.0f} nT',
+                       help=f'Disturbance Storm Time index — observed {true_dst_time.strftime("%H:%M UTC")}')
+            _kp_med, _kp_p10, _kp_p90 = expected_kp(true_dst_value)
+            st.markdown(
+                f'<div class="storm-badge" style="background:{true_col}22;color:{true_col};border:1px solid {true_col}">{true_label}</div>'
+                f'<div style="font-size:12px;color:#8b949e;margin-top:4px;" '
+                f'title="Empirical Kp distribution at this Dst level, from OMNI2 1963-2026 (not a formula)">'
+                f'~Kp {_kp_med:.1f} <span style="color:#6b7280;">({_kp_p10:.1f}–{_kp_p90:.1f})</span></div>',
+                unsafe_allow_html=True,
+            )
 
-    st.subheader('Solar Wind & Forecast Charts')
-    st.plotly_chart(chart_dst(df_display, pred_dst, now_time, ACCURACY_ACTIVE, track_df), width='stretch')
+        with c2:
+            bz_now = float(df['Bz'].iloc[-1])
+            st.metric('IMF Bz', f'{bz_now:+.1f} nT', help='Negative = southward = storm driver')
 
-    col_l, col_r = st.columns(2)
-    with col_l:
-        st.plotly_chart(chart_bz(df_display), width='stretch')
-        st.plotly_chart(chart_speed(df_display), width='stretch')
-    with col_r:
-        st.plotly_chart(chart_vbs(df_display), width='stretch')
+        with c3:
+            spd_now = float(df['speed'].iloc[-1])
+            st.metric('SW Speed', f'{spd_now:.0f} km/s')
 
-    st.divider()
+        with c4:
+            den_now = float(df['density'].iloc[-1])
+            st.metric('SW Density', f'{den_now:.1f} n/cc')
 
-    st.subheader(f'Model Accuracy — {_caption_model} (Test Set: 2020–2026)')
-    tab1, tab2, tab3 = st.tabs(['+1h Forecast', '+3h Forecast', '+6h Forecast'])
+        with c5:
+            vbs_now = float(df['VBs'].iloc[-1])
+            vbs_label = 'Active' if vbs_now > 1.0 else 'Quiet'
+            vbs_str = f'{vbs_now:.3f} mV/m' if vbs_now >= 0.001 else f'{vbs_now:.2e} mV/m'
+            st.metric('VBs', vbs_str, delta=vbs_label,
+                      help='Solar wind-magnetosphere coupling. >1 mV/m = active driving')
 
-    for t, horizon in zip([tab1, tab2, tab3], ['+1h', '+3h', '+6h']):
-        m = ACCURACY_ACTIVE.get(horizon, ACCURACY_ENSEMBLE_DEFAULT.get(horizon, {}))
-        with t:
-            a1, a2, a3, a4 = st.columns(4)
-            a1.metric('MAE',       f'{m["MAE"]} nT')
-            a2.metric('RMSE',      f'{m["RMSE"]} nT')
-            a3.metric('R²',        f'{m["R²"]:.3f}')
-            a4.metric('Storm MAE', f'{m["Storm MAE"]} nT', help='MAE on Dst < -50 nT hours only')
+        st.divider()
 
-            if not USE_ENSEMBLE and not USE_WEIGHTED and not USE_STRAT_WEIGHTED:
-                b1, b2, b3 = st.columns(3)
-                b1.metric('Precision', m['Precision'], help='Of storms predicted, how many were real')
-                b2.metric('Recall',    m['Recall'],    help='Of real storms, how many did we catch')
-                b3.metric('F1 Score',  f'{m["F1"]:.3f}')
+        # ── Model B short-term forecast ───────────────────────────────────────────
+        st.subheader('Dst Forecast — Model B  (+1h / +3h / +6h)')
+        f1, f2, f3 = st.columns(3)
 
-    st.divider()
+        for col, h, dst, prob in zip([f1, f2, f3], HORIZONS, pred_dst, prob_dst):
+            label, color = storm_label(dst)
+            kp_med, kp_p10, kp_p90 = expected_kp(dst)
+            with col:
+                st.metric(f'+{h}h', f'{dst:+.0f} nT')
+                st.markdown(
+                    f'<div class="storm-badge" style="background:{color}22;color:{color};border:1px solid {color}">'
+                    f'{label}</div>'
+                    f'<div style="font-size:12px;color:#8b949e;margin-top:4px;" '
+                    f'title="Empirical Kp distribution at this Dst level, from OMNI2 1963-2026 (not a formula)">'
+                    f'~Kp {kp_med:.1f} <span style="color:#6b7280;">({kp_p10:.1f}–{kp_p90:.1f})</span></div>'
+                    f'<div style="font-size:10px;color:#6b7280;margin-top:3px;">'
+                    f'P(storm, Dst ≤ {STORM_THRESHOLD:.0f} nT): {prob:.0f}%</div>',
+                    unsafe_allow_html=True,
+                )
 
-    with st.expander('NOAA Geomagnetic Storm Scale Reference'):
-        st.markdown("""
-| Level | Dst threshold | Effects |
-|---|---|---|
-| **Quiet** | > -30 nT | No impact |
-| **Weak G1** | -30 to -50 nT | Minor power grid fluctuations |
-| **Moderate G2** | -50 to -100 nT | Power systems alerts, HF radio disruption |
-| **Intense G3** | -100 to -200 nT | Voltage corrections, satellite drag increases |
-| **Extreme G4+** | < -200 nT | Widespread power outages, GPS failure, auroras at low latitudes |
-""")
+        # ── Model A early warning forecast ────────────────────────────────────────
+        # Shows both: the Dst forecast (pred_early) as the headline metric like Model B's
+        # cards, and P(storm) (prob_early -- the actually-validated output, AUC 0.90/0.84/0.73)
+        # as a small de-emphasized line underneath. pred_early's own regression R² is weak
+        # (negative at +24h -- docs/ROADMAP.md Tier 1.3), so it's shown softer/smaller, matching
+        # how it's already caveated in the sidebar toggle's help text.
+        if prob_early is not None:
+            st.subheader('Early Warning — Model A  (+6h / +12h / +24h)')
+            e1, e2, e3 = st.columns(3)
+            for col, h, p in zip([e1, e2, e3], HORIZONS_A, prob_early):
+                dst_val = pred_early[HORIZONS_A.index(h)] if pred_early is not None else None
+                if dst_val is not None:
+                    label, color = storm_label(dst_val)
+                else:
+                    label = 'Storm likely' if p >= 0.5 else 'Quiet likely'
+                    color = '#f87171' if p >= 0.5 else '#4ade80'
+                with col:
+                    if dst_val is not None:
+                        st.metric(f'+{h}h', f'{dst_val:+.0f} nT')
+                    else:
+                        st.metric(f'+{h}h', f'{p*100:.0f}%')
+                    st.markdown(
+                        f'<div class="storm-badge" style="background:{color}22;color:{color};'
+                        f'border:1px solid {color};opacity:0.85">{label}</div>'
+                        f'<div style="font-size:10px;color:#6b7280;margin-top:3px;">'
+                        f'P(storm, Dst ≤ {model_a_threshold:.0f} nT): {p*100:.0f}%</div>',
+                        unsafe_allow_html=True,
+                    )
 
-    if USE_STRAT_WEIGHTED:
-        _model_desc = 'Stratified + Weighted Ensemble (3 regimes × [LSTM + Transformer + TCN], learned per-horizon weights)'
-    elif USE_WEIGHTED:
-        _model_desc = 'Weighted Ensemble (LSTM + Transformer + TCN · learned per-horizon meta-weights)'
-    elif USE_ENSEMBLE:
-        _model_desc = 'Stratified Ensemble (3 × LSTM, routed by Dst regime)'
-    else:
-        _model_desc = '2-layer LSTM with attention'
-    st.caption(f'Model: {_model_desc} · Trained on NASA OMNI2 1966–2020 · Data: NOAA SWPC')
+            # +6h agreement check — compare Model A's P(storm) against Model B's storm_probability
+            # at the matching horizon (both are now probabilities, not a Dst-nT difference).
+            b_prob_6h = float(prob_dst[HORIZONS.index(6)]) if 6 in HORIZONS else None
+            a_prob_6h = float(prob_early[0]) * 100
+            if b_prob_6h is not None:
+                prob_diff = abs(a_prob_6h - b_prob_6h)
+                if prob_diff < 15:
+                    st.success(f'+6h agreement: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — high confidence ({prob_diff:.0f}pp diff)')
+                elif prob_diff < 40:
+                    st.warning(f'+6h divergence: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — moderate uncertainty ({prob_diff:.0f}pp diff)')
+                else:
+                    st.error(f'+6h strong disagreement: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — high uncertainty ({prob_diff:.0f}pp diff)')
+
+        st.divider()
+
+        st.subheader('Solar Wind & Forecast Charts')
+        st.plotly_chart(chart_dst(df_display, pred_dst, now_time, ACCURACY_ACTIVE, track_df), width='stretch')
+
+        col_l, col_r = st.columns(2)
+        with col_l:
+            st.plotly_chart(chart_bz(df_display), width='stretch')
+            st.plotly_chart(chart_speed(df_display), width='stretch')
+        with col_r:
+            st.plotly_chart(chart_vbs(df_display), width='stretch')
+
+        st.divider()
+
+        st.subheader(f'Model Accuracy — {_caption_model} (Test Set: 2020–2026)')
+        tab1, tab2, tab3 = st.tabs(['+1h Forecast', '+3h Forecast', '+6h Forecast'])
+
+        for t, horizon in zip([tab1, tab2, tab3], ['+1h', '+3h', '+6h']):
+            m = ACCURACY_ACTIVE.get(horizon, ACCURACY_ENSEMBLE_DEFAULT.get(horizon, {}))
+            with t:
+                a1, a2, a3, a4 = st.columns(4)
+                a1.metric('MAE',       f'{m["MAE"]} nT')
+                a2.metric('RMSE',      f'{m["RMSE"]} nT')
+                a3.metric('R²',        f'{m["R²"]:.3f}')
+                a4.metric('Storm MAE', f'{m["Storm MAE"]} nT', help='MAE on Dst < -50 nT hours only')
+
+                if not USE_ENSEMBLE and not USE_WEIGHTED and not USE_STRAT_WEIGHTED:
+                    b1, b2, b3 = st.columns(3)
+                    b1.metric('Precision', m['Precision'], help='Of storms predicted, how many were real')
+                    b2.metric('Recall',    m['Recall'],    help='Of real storms, how many did we catch')
+                    b3.metric('F1 Score',  f'{m["F1"]:.3f}')
+
+        st.divider()
+
+        with st.expander('NOAA Geomagnetic Storm Scale Reference'):
+            st.markdown("""
+    | Level | Dst threshold | Effects |
+    |---|---|---|
+    | **Quiet** | > -30 nT | No impact |
+    | **Weak G1** | -30 to -50 nT | Minor power grid fluctuations |
+    | **Moderate G2** | -50 to -100 nT | Power systems alerts, HF radio disruption |
+    | **Intense G3** | -100 to -200 nT | Voltage corrections, satellite drag increases |
+    | **Extreme G4+** | < -200 nT | Widespread power outages, GPS failure, auroras at low latitudes |
+    """)
+
+        if USE_STRAT_WEIGHTED:
+            _model_desc = 'Stratified + Weighted Ensemble (3 regimes × [LSTM + Transformer + TCN], learned per-horizon weights)'
+        elif USE_WEIGHTED:
+            _model_desc = 'Weighted Ensemble (LSTM + Transformer + TCN · learned per-horizon meta-weights)'
+        elif USE_ENSEMBLE:
+            _model_desc = 'Stratified Ensemble (3 × LSTM, routed by Dst regime)'
+        else:
+            _model_desc = '2-layer LSTM with attention'
+        st.caption(f'Model: {_model_desc} · Trained on NASA OMNI2 1966–2020 · Data: NOAA SWPC')
+    _render_live_body()
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 2 — STORM REPLAY
@@ -1231,197 +1233,199 @@ with tab_replay:
         unsafe_allow_html=True,
     )
 
-    # ── Load data ─────────────────────────────────────────────────────────────
-    omni_available = (DATA / 'omni2_all_years.dat.txt').exists()
-    storms_dir     = DATA / 'storms'
-    safe_name      = ''.join(c if c.isalnum() else '_' for c in selected_storm)[:40].rstrip('_')
-    csv_cached     = (storms_dir / f'{safe_name}.csv').exists()
+    def _render_replay_body():
+        # ── Load data ─────────────────────────────────────────────────────────────
+        omni_available = (DATA / 'omni2_all_years.dat.txt').exists()
+        storms_dir     = DATA / 'storms'
+        safe_name      = ''.join(c if c.isalnum() else '_' for c in selected_storm)[:40].rstrip('_')
+        csv_cached     = (storms_dir / f'{safe_name}.csv').exists()
 
-    if not omni_available and not csv_cached:
-        st.warning(
-            '⚠️ `data/omni2_all_years.dat.txt` not found and no cached extract exists. '
-            'Download the OMNI2 file (see README) to enable Storm Replay.'
-        )
-        st.stop()
-
-    try:
-        if USE_STRAT_WEIGHTED:
-            storm_display, pred_df = precompute_replay_stratified_weighted(
-                strat_weighted_model, scaler_X, scaler_y, selected_storm)
-        elif USE_WEIGHTED:
-            storm_display, pred_df = precompute_replay_weighted(
-                weighted_model, scaler_X, scaler_y, selected_storm)
-        elif USE_ENSEMBLE:
-            storm_display, pred_df = precompute_replay_ensemble(
-                ensemble_model, scaler_X, scaler_y, selected_storm)
-        else:
-            storm_display, pred_df = precompute_replay(model, scaler_X, scaler_y, selected_storm)
-    except Exception as e:
-        st.error(f'Failed to prepare storm data: {e}')
-        st.stop()
-
-    if len(storm_display) == 0:
-        st.error(
-            'No data returned for this storm window. '
-            'For the June 2026 storm, NASA SPDF may not have published the data yet '
-            '(typical lag: 1-3 months). Try again later or select a different storm.'
-        )
-        st.stop()
-
-    max_step = len(storm_display) - 1
-
-    # Clamp step in case session state is stale from a previous longer storm
-    if st.session_state.replay_step > max_step:
-        st.session_state.replay_step = 0
-
-    # ── Replay controls ───────────────────────────────────────────────────────
-    ctrl1, ctrl2, ctrl3, ctrl4, ctrl5 = st.columns([1.2, 1.2, 1.2, 1.2, 4])
-
-    with ctrl1:
-        play_btn = st.button(
-            '▶ Play',
-            disabled=st.session_state.replay_playing or st.session_state.replay_step >= max_step,
-        )
-    with ctrl2:
-        pause_btn = st.button('⏸ Pause', disabled=not st.session_state.replay_playing)
-    with ctrl3:
-        reset_btn = st.button('⏮ Reset')
-    with ctrl4:
-        step_btn = st.button('⏭ +1 h')
-    with ctrl5:
-        SPEED_OPTIONS = {'Slow': 0.7, 'Normal': 0.3, 'Fast': 0.05}
-        # Radio buttons register on a single click — sliders reset during rapid reruns
-        speed_label = st.radio(
-            'Speed',
-            options=list(SPEED_OPTIONS.keys()),
-            index=list(SPEED_OPTIONS.keys()).index(st.session_state.get('replay_speed_label', 'Normal')),
-            horizontal=True,
-            key='replay_speed_radio',
-        )
-        st.session_state.replay_speed_label = speed_label
-        st.session_state.replay_speed_delay = SPEED_OPTIONS[speed_label]
-
-    if play_btn:
-        st.session_state.replay_playing = True
-        st.rerun()
-    if pause_btn:
-        st.session_state.replay_playing = False
-    if reset_btn:
-        st.session_state.replay_step    = 0
-        st.session_state.replay_playing = False
-        st.rerun()
-    if step_btn:
-        st.session_state.replay_step    = min(st.session_state.replay_step + 1, max_step)
-        st.session_state.replay_playing = False
-
-    # ── Progress bar ──────────────────────────────────────────────────────────
-    step         = st.session_state.replay_step
-    current_time = storm_display.index[step]
-    progress_pct = step / max(max_step, 1)
-
-    st.progress(
-        progress_pct,
-        text=f'Hour {step + 1} / {max_step + 1}  —  **{current_time.strftime("%Y-%m-%d %H:%M UTC")}**',
-    )
-
-    st.divider()
-
-    # ── Metrics at cursor ─────────────────────────────────────────────────────
-    row         = pred_df.iloc[step]
-    cur_dst     = float(storm_display['Dst'].iloc[step])
-    cur_label, cur_color = storm_label(cur_dst)
-
-    st.markdown('**Conditions at replay cursor:**')
-    mc1, mc2, mc3, mc4, mc5 = st.columns(5)
-
-    with mc1:
-        st.metric('Dst (observed)', f'{cur_dst:+.0f} nT')
-        st.markdown(
-            f'<div class="replay-badge" style="background:{cur_color}22;color:{cur_color};'
-            f'border:1px solid {cur_color}">{cur_label}</div>',
-            unsafe_allow_html=True,
-        )
-
-    for col_w, h, pred_key in zip([mc2, mc3, mc4], HORIZONS, ['pred_1h', 'pred_3h', 'pred_6h']):
-        pred_val   = row[pred_key]
-        future_idx = step + h
-        actual_fut = (float(storm_display['Dst'].iloc[future_idx])
-                      if future_idx <= max_step else None)
-
-        plabel, pcolor = (storm_label(pred_val) if not np.isnan(pred_val)
-                          else ('—', '#6b7280'))
-
-        delta_str = None
-        if actual_fut is not None and not np.isnan(pred_val):
-            err = pred_val - actual_fut
-            delta_str = f'err {err:+.1f} nT vs actual {actual_fut:+.0f} nT'
-
-        with col_w:
-            st.metric(
-                f'+{h}h Forecast',
-                f'{pred_val:+.0f} nT' if not np.isnan(pred_val) else '—',
-                delta=delta_str,
-                delta_color='off',
+        if not omni_available and not csv_cached:
+            st.warning(
+                '⚠️ `data/omni2_all_years.dat.txt` not found and no cached extract exists. '
+                'Download the OMNI2 file (see README) to enable Storm Replay.'
             )
+            return
+
+        try:
+            if USE_STRAT_WEIGHTED:
+                storm_display, pred_df = precompute_replay_stratified_weighted(
+                    strat_weighted_model, scaler_X, scaler_y, selected_storm)
+            elif USE_WEIGHTED:
+                storm_display, pred_df = precompute_replay_weighted(
+                    weighted_model, scaler_X, scaler_y, selected_storm)
+            elif USE_ENSEMBLE:
+                storm_display, pred_df = precompute_replay_ensemble(
+                    ensemble_model, scaler_X, scaler_y, selected_storm)
+            else:
+                storm_display, pred_df = precompute_replay(model, scaler_X, scaler_y, selected_storm)
+        except Exception as e:
+            st.error(f'Failed to prepare storm data: {e}')
+            return
+
+        if len(storm_display) == 0:
+            st.error(
+                'No data returned for this storm window. '
+                'For the June 2026 storm, NASA SPDF may not have published the data yet '
+                '(typical lag: 1-3 months). Try again later or select a different storm.'
+            )
+            return
+
+        max_step = len(storm_display) - 1
+
+        # Clamp step in case session state is stale from a previous longer storm
+        if st.session_state.replay_step > max_step:
+            st.session_state.replay_step = 0
+
+        # ── Replay controls ───────────────────────────────────────────────────────
+        ctrl1, ctrl2, ctrl3, ctrl4, ctrl5 = st.columns([1.2, 1.2, 1.2, 1.2, 4])
+
+        with ctrl1:
+            play_btn = st.button(
+                '▶ Play',
+                disabled=st.session_state.replay_playing or st.session_state.replay_step >= max_step,
+            )
+        with ctrl2:
+            pause_btn = st.button('⏸ Pause', disabled=not st.session_state.replay_playing)
+        with ctrl3:
+            reset_btn = st.button('⏮ Reset')
+        with ctrl4:
+            step_btn = st.button('⏭ +1 h')
+        with ctrl5:
+            SPEED_OPTIONS = {'Slow': 0.7, 'Normal': 0.3, 'Fast': 0.05}
+            # Radio buttons register on a single click — sliders reset during rapid reruns
+            speed_label = st.radio(
+                'Speed',
+                options=list(SPEED_OPTIONS.keys()),
+                index=list(SPEED_OPTIONS.keys()).index(st.session_state.get('replay_speed_label', 'Normal')),
+                horizontal=True,
+                key='replay_speed_radio',
+            )
+            st.session_state.replay_speed_label = speed_label
+            st.session_state.replay_speed_delay = SPEED_OPTIONS[speed_label]
+
+        if play_btn:
+            st.session_state.replay_playing = True
+            st.rerun()
+        if pause_btn:
+            st.session_state.replay_playing = False
+        if reset_btn:
+            st.session_state.replay_step    = 0
+            st.session_state.replay_playing = False
+            st.rerun()
+        if step_btn:
+            st.session_state.replay_step    = min(st.session_state.replay_step + 1, max_step)
+            st.session_state.replay_playing = False
+
+        # ── Progress bar ──────────────────────────────────────────────────────────
+        step         = st.session_state.replay_step
+        current_time = storm_display.index[step]
+        progress_pct = step / max(max_step, 1)
+
+        st.progress(
+            progress_pct,
+            text=f'Hour {step + 1} / {max_step + 1}  —  **{current_time.strftime("%Y-%m-%d %H:%M UTC")}**',
+        )
+
+        st.divider()
+
+        # ── Metrics at cursor ─────────────────────────────────────────────────────
+        row         = pred_df.iloc[step]
+        cur_dst     = float(storm_display['Dst'].iloc[step])
+        cur_label, cur_color = storm_label(cur_dst)
+
+        st.markdown('**Conditions at replay cursor:**')
+        mc1, mc2, mc3, mc4, mc5 = st.columns(5)
+
+        with mc1:
+            st.metric('Dst (observed)', f'{cur_dst:+.0f} nT')
             st.markdown(
-                f'<div class="replay-badge" style="background:{pcolor}22;color:{pcolor};'
-                f'border:1px solid {pcolor}">{plabel}</div>',
+                f'<div class="replay-badge" style="background:{cur_color}22;color:{cur_color};'
+                f'border:1px solid {cur_color}">{cur_label}</div>',
                 unsafe_allow_html=True,
             )
 
-    with mc5:
-        bz_cur  = float(storm_display['Bz'].iloc[step])
-        vbs_cur = float(storm_display['VBs'].iloc[step])
-        spd_cur = float(storm_display['speed'].iloc[step])
-        st.metric('IMF Bz',   f'{bz_cur:+.1f} nT')
-        st.metric('SW Speed', f'{spd_cur:.0f} km/s')
-        st.metric('VBs',      f'{vbs_cur:.2f} mV/m')
+        for col_w, h, pred_key in zip([mc2, mc3, mc4], HORIZONS, ['pred_1h', 'pred_3h', 'pred_6h']):
+            pred_val   = row[pred_key]
+            future_idx = step + h
+            actual_fut = (float(storm_display['Dst'].iloc[future_idx])
+                          if future_idx <= max_step else None)
 
-    st.divider()
+            plabel, pcolor = (storm_label(pred_val) if not np.isnan(pred_val)
+                              else ('—', '#6b7280'))
 
-    # ── Replay charts ─────────────────────────────────────────────────────────
-    st.plotly_chart(chart_replay_dst(storm_display, pred_df, step), width='stretch')
+            delta_str = None
+            if actual_fut is not None and not np.isnan(pred_val):
+                err = pred_val - actual_fut
+                delta_str = f'err {err:+.1f} nT vs actual {actual_fut:+.0f} nT'
 
-    rc1, rc2, rc3 = st.columns(3)
-    with rc1:
-        st.plotly_chart(chart_replay_bz(storm_display, step),    width='stretch')
-    with rc2:
-        st.plotly_chart(chart_replay_speed(storm_display, step), width='stretch')
-    with rc3:
-        st.plotly_chart(chart_replay_vbs(storm_display, step),   width='stretch')
-
-    # ── Storm-level accuracy card ─────────────────────────────────────────────
-    with st.expander('📊 Model accuracy on this storm'):
-        try:
-            maes = compute_storm_replay_mae(storm_display, pred_df)
-            am1, am2, am3 = st.columns(3)
-            for col_m, h in zip([am1, am2, am3], ['+1h', '+3h', '+6h']):
-                typ = ACCURACY_ACTIVE.get(h, ACCURACY_ENSEMBLE_DEFAULT.get(h, {})).get('MAE')
-                col_m.metric(
-                    f'{h} MAE (this storm)', f'{maes[h]:.1f} nT',
-                    help=(f'Typical test-set {h} MAE for {_caption_model}: {typ} nT'
-                          if typ is not None else None),
+            with col_w:
+                st.metric(
+                    f'+{h}h Forecast',
+                    f'{pred_val:+.0f} nT' if not np.isnan(pred_val) else '—',
+                    delta=delta_str,
+                    delta_color='off',
                 )
-            st.caption(
-                f'Storm MAE is computed across the full replay window for the **{_caption_model}** model. '
-                'It tends to be higher than the overall test-set MAE because '
-                'extreme storms are harder to predict precisely.'
-            )
-        except Exception:
-            st.info('Accuracy summary will appear once data is loaded.')
+                st.markdown(
+                    f'<div class="replay-badge" style="background:{pcolor}22;color:{pcolor};'
+                    f'border:1px solid {pcolor}">{plabel}</div>',
+                    unsafe_allow_html=True,
+                )
 
-    # Animation loop — uses st_autorefresh (schedules a future rerun) rather than
-    # time.sleep()+st.rerun() (which aborts script execution immediately, so any
-    # tab defined later in this file — CME Watch, Archive — would never render
-    # for as long as playback was active, since st.rerun() never returns).
-    if st.session_state.replay_playing:
-        delay_ms = int(st.session_state.get('replay_speed_delay', 0.3) * 1000)
-        st_autorefresh(interval=delay_ms, key='replay_autorefresh')
-        new_step = st.session_state.replay_step + 1
-        if new_step > max_step:
-            st.session_state.replay_playing = False
-        else:
-            st.session_state.replay_step = new_step
+        with mc5:
+            bz_cur  = float(storm_display['Bz'].iloc[step])
+            vbs_cur = float(storm_display['VBs'].iloc[step])
+            spd_cur = float(storm_display['speed'].iloc[step])
+            st.metric('IMF Bz',   f'{bz_cur:+.1f} nT')
+            st.metric('SW Speed', f'{spd_cur:.0f} km/s')
+            st.metric('VBs',      f'{vbs_cur:.2f} mV/m')
+
+        st.divider()
+
+        # ── Replay charts ─────────────────────────────────────────────────────────
+        st.plotly_chart(chart_replay_dst(storm_display, pred_df, step), width='stretch')
+
+        rc1, rc2, rc3 = st.columns(3)
+        with rc1:
+            st.plotly_chart(chart_replay_bz(storm_display, step),    width='stretch')
+        with rc2:
+            st.plotly_chart(chart_replay_speed(storm_display, step), width='stretch')
+        with rc3:
+            st.plotly_chart(chart_replay_vbs(storm_display, step),   width='stretch')
+
+        # ── Storm-level accuracy card ─────────────────────────────────────────────
+        with st.expander('📊 Model accuracy on this storm'):
+            try:
+                maes = compute_storm_replay_mae(storm_display, pred_df)
+                am1, am2, am3 = st.columns(3)
+                for col_m, h in zip([am1, am2, am3], ['+1h', '+3h', '+6h']):
+                    typ = ACCURACY_ACTIVE.get(h, ACCURACY_ENSEMBLE_DEFAULT.get(h, {})).get('MAE')
+                    col_m.metric(
+                        f'{h} MAE (this storm)', f'{maes[h]:.1f} nT',
+                        help=(f'Typical test-set {h} MAE for {_caption_model}: {typ} nT'
+                              if typ is not None else None),
+                    )
+                st.caption(
+                    f'Storm MAE is computed across the full replay window for the **{_caption_model}** model. '
+                    'It tends to be higher than the overall test-set MAE because '
+                    'extreme storms are harder to predict precisely.'
+                )
+            except Exception:
+                st.info('Accuracy summary will appear once data is loaded.')
+
+        # Animation loop — uses st_autorefresh (schedules a future rerun) rather than
+        # time.sleep()+st.rerun() (which aborts script execution immediately, so any
+        # tab defined later in this file — CME Watch, Archive — would never render
+        # for as long as playback was active, since st.rerun() never returns).
+        if st.session_state.replay_playing:
+            delay_ms = int(st.session_state.get('replay_speed_delay', 0.3) * 1000)
+            st_autorefresh(interval=delay_ms, key='replay_autorefresh')
+            new_step = st.session_state.replay_step + 1
+            if new_step > max_step:
+                st.session_state.replay_playing = False
+            else:
+                st.session_state.replay_step = new_step
+    _render_replay_body()
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 3 — CME WATCH (every currently-tracked CME, not just the top banner pick)
