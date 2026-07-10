@@ -18,7 +18,7 @@ data/goes_flares_1996_2016.csv
 data/main_phase_events_labeled.csv
 data/main_phase_events_with_tec.csv
 data/ionex_cache/
-data/archive.json
+
 data/tec_cache
 
 # Regional TEC bulk download (~1.8GB, ~1650 files) — regenerated via data/download_tec.ps1
