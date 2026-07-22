@@ -2,6 +2,12 @@
 
 A complete reference for every element displayed in `app.py` — where the data comes from, how it is computed, and what it means.
 
+> **⚠️ Partially outdated.** This guide predates the app's reorganization into 6 tabs
+> (Live Dashboard · Storm Replay · CME Watch · Archive · Altitude Impact · About) — e.g. it
+> still describes Storm Replay as a sidebar panel. The math and data-source explanations below
+> remain accurate; for the current layout and the newer features (unified threat board,
+> altitude-impact panel, running production accuracy), see the README and the in-app **About** tab.
+
 ---
 
 ## Table of Contents

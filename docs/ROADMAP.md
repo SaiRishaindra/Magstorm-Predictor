@@ -58,7 +58,7 @@ re-deriving dead ends.
 | 3.5 | **Storm-weighted retraining of Model B** — oversample/up-weight Dst < −100 windows; consider fine-tuning on cycle-25 data only, to check for drift | Storm MAE (16–25 nT) is Model B's real weakness, not quiet-time MAE where it already excels. |
 | 3.6 🧪 | **Sequence model for Main-Phase on 1-min data** — a small TCN over the ±2h window around onset instead of hand-built features (only after 2.1 lands) | Hand features may be leaving sub-hourly shape information on the table. Model-family swaps on hourly tabular data are already proven exhausted (see Tier 5), so a genuinely different representation is the only ML lever left. |
 | 3.7 🧪 | **Survival analysis for duration** — treat time-to-peak as a censored time-to-event variable (gradient-boosted Cox/AFT) instead of plain MSE regression | Duration is literally a time-to-event variable; the correct statistical framing might beat regression outright. Cheap to test with `scikit-survival`. |
-| 3.8 | **Continuous validation harness** — a nightly script scores every archived prediction (`records/`, `archive.json`) against real OMNI2 outcomes once the data lands; a running skill dashboard in the app | Without this, there's no way to know whether any of the above actually helps in production. **This is the item that makes "further additions won't matter" true** — it turns the app into its own experiment log, so every future change is measured, not assumed. |
+| 3.8 | **Continuous validation harness** — a nightly script scores every archived prediction (`records/`, `archive.json`) against real OMNI2 outcomes once the data lands; a running skill dashboard in the app | ✅ **Done (v1).** `validate_predictions.py` scores every archived storm's onset-time prediction against the observed outcome recorded at archiving (intensity MAE, peak-time MAE) and writes `data/validation_report.json`; the About tab surfaces the running numbers with an explicit small-sample caveat (n=3 storms at launch). Archived CMEs are summarized but not yet outcome-scored — their archive entries store only the prediction, and n<10 is too small for a Dst cross-reference to mean anything; documented as the harness's known gap. Run manually or on a schedule (cron/GitHub Actions). |
 
 ---
 
@@ -68,7 +68,7 @@ re-deriving dead ends.
 - 🧪 **Coronal dimming features from SDO/AIA** as an Earth-directedness signal.
 - 🧪 **Muon/neutron monitor Forbush-decrease precursors** — hours of pre-shock warning latent in cosmic-ray data; exotic but real literature.
 - 🧪 **HELCATS heliospheric-imager tracked CME kinematics** as mid-transit correction updates ("the CME is ahead/behind schedule").
-- **Alert delivery** (webhook/email/Telegram when any probability crosses a threshold) — a product feature, not a modeling one, but high user value.
+- **Alert delivery** (webhook/email/Telegram when any probability crosses a threshold) — ✅ **Done (infrastructure).** `check_alert_thresholds()` + `send_alert()` in `predictor_core.py`, wired into `predict_and_store.py`. Posts a Slack-compatible JSON payload to `ALERT_WEBHOOK_URL` (works with Slack, Discord's Slack-mode, Zapier, or any custom endpoint); silently no-ops until that env var is configured. Thresholds: Model B ≥70% storm probability, Model A ≥60%, CME ≥50%, or an active main phase predicted ≤ −100 nT.
 
 ---
 

@@ -239,6 +239,103 @@ def expected_kp(dst: float):
             return med, p10, p90
     return KP_BY_DST_BAND[-1][2:]  # deepest band as fallback for anything more extreme
 
+# ── Altitude impact (Tier: finishing touches) ──────────────────────────────────
+# Precomputed offline via NRLMSIS (pymsis) -- see scratchpad build_altitude_table.py.
+# Not a runtime dependency: pymsis is a compiled Fortran package, too risky to add
+# to the deployed app's requirements.txt. This is a pure JSON lookup instead.
+ALTITUDE_TABLE_PATH = DATA / 'altitude_impact_table.json'
+
+def load_altitude_table():
+    if not ALTITUDE_TABLE_PATH.exists():
+        return None
+    with open(ALTITUDE_TABLE_PATH) as f:
+        return json.load(f)
+
+def leo_drag_ratios(kp: float, table=None):
+    """Returns {altitude_km: density_ratio_vs_quiet} for the given Kp, linearly
+    interpolated between the precomputed integer-Kp rows. Ratio is relative to
+    Kp=1 (quiet) at the same altitude -- proportional to satellite drag increase."""
+    table = table or load_altitude_table()
+    if table is None:
+        return {}
+    kp_c = max(0, min(9, kp))
+    lo, hi = int(kp_c), min(int(kp_c) + 1, 9)
+    frac = kp_c - lo
+    row_lo = table['ratios'][str(lo)]
+    row_hi = table['ratios'][str(hi)]
+    return {
+        int(alt): round(row_lo[str(alt)] * (1 - frac) + row_hi[str(alt)] * frac, 2)
+        for alt in table['altitudes_km']
+    }
+
+# Qualitative impact bands (not model-derived -- standard NOAA space-weather-scale
+# domain knowledge, keyed to storm_label()'s category). Kept clearly separate from
+# the quantitative LEO drag numbers above so the two are never confused.
+ALTITUDE_BANDS_QUALITATIVE = [
+    {'band': 'Ground (0 km)', 'mechanism': 'Geomagnetically induced currents (GICs) in power grids, driven by dB/dt at the surface'},
+    {'band': 'Ionosphere D/E layer (60-150 km)', 'mechanism': 'HF radio absorption / blackout on the sunlit side, driven by solar X-ray flux and energetic particles'},
+    {'band': 'LEO (200-2,000 km)', 'mechanism': 'Thermosphere heating increases atmospheric density -> satellite drag, orbit decay (see chart)'},
+    {'band': 'GPS / MEO (~20,200 km)', 'mechanism': 'Ionospheric scintillation and TEC gradients degrade GNSS ranging accuracy'},
+    {'band': 'GEO (~36,000 km)', 'mechanism': 'Energetic electron flux causes spacecraft surface/deep-dielectric charging'},
+    {'band': 'Radiation belts (1,000-60,000 km)', 'mechanism': 'Relativistic electron flux enhancement can damage spacecraft electronics'},
+]
+
+# ── Alert delivery (Roadmap Tier 4) ─────────────────────────────────────────────
+# Generic webhook interface -- posts a Slack-compatible JSON payload ({"text": ...}),
+# which Slack, Discord (via its Slack-compatible webhook mode), and most generic
+# webhook receivers (Zapier, Make, a custom endpoint) all accept directly. Needs
+# ALERT_WEBHOOK_URL set as an environment variable to actually send anything --
+# the threshold-checking logic below is independently useful/testable without it.
+ALERT_MODEL_B_PROB_THRESHOLD = 70.0    # % chance of Dst <= STORM_THRESHOLD at any horizon
+ALERT_MODEL_A_PROB_THRESHOLD = 60.0    # % chance of Dst <= model_a_threshold at any horizon
+ALERT_CME_PROB_THRESHOLD     = 50.0    # % chance of storm from a pending CME
+
+def check_alert_thresholds(prob_dst=None, horizons_b=None, prob_early=None, horizons_a=None,
+                            cme_outlook=None, mp=None):
+    """Returns a list of triggered-alert dicts, given the same signals shown on the
+    Live Dashboard's Threat Board. Pure logic, no I/O -- independently testable."""
+    alerts = []
+    if prob_dst is not None and horizons_b is not None:
+        for h, p in zip(horizons_b, prob_dst):
+            if p >= ALERT_MODEL_B_PROB_THRESHOLD:
+                alerts.append({
+                    'source': 'Model B', 'severity': 'storm_probability',
+                    'message': f'Model B: {p:.0f}% chance of storm (Dst <= {STORM_THRESHOLD} nT) at +{h}h',
+                })
+    if prob_early is not None and horizons_a is not None:
+        for h, p in zip(horizons_a, prob_early):
+            if p * 100 >= ALERT_MODEL_A_PROB_THRESHOLD:
+                alerts.append({
+                    'source': 'Model A', 'severity': 'early_warning',
+                    'message': f'Model A early warning: {p*100:.0f}% chance of storm at +{h}h',
+                })
+    if cme_outlook and cme_outlook['probability'] * 100 >= ALERT_CME_PROB_THRESHOLD:
+        alerts.append({
+            'source': 'CME Outlook', 'severity': 'cme_pending',
+            'message': (f'CME outlook: {cme_outlook["probability"]*100:.0f}% chance of storm, '
+                        f'est. arrival {cme_outlook["arrival_time"].strftime("%b %d %H:%M UTC")}'),
+        })
+    if mp and not mp.get('resolved_from_data') and mp['intensity_dst'] <= MODERATE_THRESHOLD:
+        alerts.append({
+            'source': 'Main-Phase', 'severity': 'active_storm',
+            'message': f'Main-phase storm in progress: predicted peak {mp["intensity_dst"]:+.0f} nT',
+        })
+    return alerts
+
+def send_alert(alert: dict, webhook_url: str = None) -> bool:
+    """Posts one alert to a generic (Slack-compatible) webhook. Returns True if sent.
+    No-ops (returns False) if no webhook_url is configured -- callers should treat
+    that as expected, not an error, until a webhook URL is actually set up."""
+    import os
+    webhook_url = webhook_url or os.environ.get('ALERT_WEBHOOK_URL')
+    if not webhook_url:
+        return False
+    try:
+        resp = requests.post(webhook_url, json={'text': f'🌩️ [{alert["source"]}] {alert["message"]}'}, timeout=10)
+        return resp.status_code < 300
+    except Exception:
+        return False
+
 def storm_probability(pred_dst: float, rmse: float, threshold: float = STORM_THRESHOLD) -> float:
     """Probability (%) that the true Dst at this horizon is <= threshold.
 

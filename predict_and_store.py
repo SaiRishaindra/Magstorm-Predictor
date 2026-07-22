@@ -35,7 +35,7 @@ import torch
 from supabase import create_client
 
 from predictor_core import (
-    DATA, DEVICE, FEATURE_COLS, HORIZONS, STORM_THRESHOLD,
+    DATA, DEVICE, FEATURE_COLS, HORIZONS, HORIZONS_A, STORM_THRESHOLD,
     fetch_live_data, compute_forecast_track,
     load_model, load_ensemble_model, load_weighted_ensemble,
     load_stratified_weighted_ensemble, load_model_a_classifier,
@@ -43,6 +43,7 @@ from predictor_core import (
     run_stratified_weighted_prediction, run_model_a_classifier_prediction,
     storm_probability, storm_label,
     compute_cme_outlook, compute_main_phase_outlook,
+    check_alert_thresholds, send_alert,
 )
 
 CHART_BUCKET = 'charts'
@@ -213,7 +214,7 @@ def build_summary_and_chart():
     # Model A — early warning classifier, best-effort (skip entirely if artifact missing).
     # Predicts P(storm, Dst <= model_a_threshold) per horizon -- not a Dst value (Tier 1.3
     # reframe: the earlier Dst-regression version had negative R^2 at +24h).
-    early_6h_prob, early_agree = None, None
+    early_6h_prob, early_agree, prob_a = None, None, None
     if (DATA / 'model_a_classifier.pt').exists():
         try:
             model_a, scaler_Xa, model_a_threshold, _ = load_model_a_classifier()
@@ -222,7 +223,7 @@ def build_summary_and_chart():
             b_6h = float(pred_dst[HORIZONS.index(6)])
             early_agree = (early_6h_prob >= 0.5) == (b_6h <= STORM_THRESHOLD)
         except Exception:
-            early_6h_prob, early_agree = None, None
+            early_6h_prob, early_agree, prob_a = None, None, None
 
     # CME outlook — base variant (matches app.py's sidebar default: X-ray toggle off)
     try:
@@ -262,6 +263,22 @@ def build_summary_and_chart():
     except Exception:
         traceback.print_exc()
         track_df = None
+
+    # Alert delivery (Roadmap Tier 4) — best-effort, never breaks the pipeline.
+    # No-ops silently unless ALERT_WEBHOOK_URL is set (see predictor_core.send_alert).
+    try:
+        prob_dst_arr = [storm_probability(pred_dst[i], acc.get(f'+{h}h', {}).get('RMSE', 10.0))
+                         for i, h in enumerate(HORIZONS)]
+        triggered = check_alert_thresholds(
+            prob_dst=prob_dst_arr, horizons_b=HORIZONS,
+            prob_early=prob_a, horizons_a=HORIZONS_A,
+            cme_outlook=cme, mp=mp,
+        )
+        for alert in triggered:
+            sent = send_alert(alert)
+            print(f"{'Sent' if sent else 'Would send (no ALERT_WEBHOOK_URL configured)'}: {alert['message']}")
+    except Exception:
+        traceback.print_exc()
 
     fig = chart_dst(df, pred_dst, now_time, accuracy=acc, track_df=track_df)
     # scale=2 -> effectively 2x resolution (960x560 base -> ~1920x1120), crisper

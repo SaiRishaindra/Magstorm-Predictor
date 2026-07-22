@@ -713,8 +713,9 @@ if USE_MODEL_A:
         model_a_reg = None  # optional -- forecast cards fall back to probability-only if missing
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
-tab_live, tab_replay, tab_cme_watch, tab_archive = st.tabs(
-    ['🔴 Live Dashboard', '⚡ Storm Replay', '🛰️ CME Watch', '📁 Archive']
+tab_live, tab_replay, tab_cme_watch, tab_archive, tab_altitude, tab_about = st.tabs(
+    ['🔴 Live Dashboard', '⚡ Storm Replay', '🛰️ CME Watch', '📁 Archive',
+     '🌐 Altitude Impact', 'ℹ️ About']
 )
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -1035,6 +1036,66 @@ with tab_live:
                     unsafe_allow_html=True,
                 )
 
+        # ── Unified Threat Board — one at-a-glance summary of all 4 live signals ──
+        # Purely additive: reads variables already computed above, doesn't touch
+        # or reorder the existing per-model banners.
+        st.markdown('##### 🎯 Current Threat Board')
+        board_cols = st.columns(4)
+        worst_label_tb, worst_color_tb = storm_label(worst_dst)
+        with board_cols[0]:
+            st.markdown(
+                f'<div class="storm-info-card"><b>Model B (+{worst_h}h)</b><br>'
+                f'<span style="color:{worst_color_tb};font-size:20px;font-weight:bold;">{worst_dst:+.0f} nT</span> '
+                f'<span style="color:#8b949e;font-size:12px;">({worst_label_tb})</span></div>',
+                unsafe_allow_html=True,
+            )
+        with board_cols[1]:
+            if prob_early is not None:
+                worst_early_prob_tb = float(np.max(prob_early))
+                worst_h_a_tb = HORIZONS_A[int(np.argmax(prob_early))]
+                st.markdown(
+                    f'<div class="storm-info-card"><b>Model A Early Warning</b><br>'
+                    f'<span style="color:#a78bfa;font-size:20px;font-weight:bold;">{worst_early_prob_tb*100:.0f}%</span> '
+                    f'<span style="color:#8b949e;font-size:12px;">(+{worst_h_a_tb}h)</span></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="storm-info-card"><b>Model A Early Warning</b><br>'
+                    '<span style="color:#6b7280;">Not available</span></div>',
+                    unsafe_allow_html=True,
+                )
+        with board_cols[2]:
+            if cme_outlook:
+                cme_lbl_tb, cme_col_tb = storm_label(cme_outlook['severity_dst'])
+                st.markdown(
+                    f'<div class="storm-info-card"><b>CME Outlook</b><br>'
+                    f'<span style="color:{cme_col_tb};font-size:20px;font-weight:bold;">{cme_outlook["probability"]*100:.0f}%</span> '
+                    f'<span style="color:#8b949e;font-size:12px;">chance, est. {cme_outlook["severity_dst"]:+.0f} nT</span></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="storm-info-card"><b>CME Outlook</b><br>'
+                    '<span style="color:#6b7280;">No pending CME</span></div>',
+                    unsafe_allow_html=True,
+                )
+        with board_cols[3]:
+            if mp:
+                mp_lbl_tb, mp_col_tb = storm_label(mp['intensity_dst'])
+                st.markdown(
+                    f'<div class="storm-info-card"><b>Main-Phase</b><br>'
+                    f'<span style="color:{mp_col_tb};font-size:20px;font-weight:bold;">{mp["intensity_dst"]:+.0f} nT</span> '
+                    f'<span style="color:#8b949e;font-size:12px;">({mp_lbl_tb})</span></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="storm-info-card"><b>Main-Phase</b><br>'
+                    '<span style="color:#6b7280;">No active storm</span></div>',
+                    unsafe_allow_html=True,
+                )
+
         st.subheader('Current Conditions')
         c1, c2, c3, c4, c5 = st.columns(5)
 
@@ -1132,6 +1193,15 @@ with tab_live:
                     st.warning(f'+6h divergence: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — moderate uncertainty ({prob_diff:.0f}pp diff)')
                 else:
                     st.error(f'+6h strong disagreement: Model B {b_prob_6h:.0f}% vs Model A {a_prob_6h:.0f}% storm probability — high uncertainty ({prob_diff:.0f}pp diff)')
+                    # Empirically measured on 4,663 held-out disagreement cases (2017–2026):
+                    # Model B is correct in 81.7% of disagreements, and a solo Model A alarm
+                    # verifies only 16.6% of the time — see docs/MODEL_AB_DISAGREEMENT.md.
+                    leaning = 'Model B' if b_prob_6h >= a_prob_6h else 'Model B (its quiet call), treating Model A\'s alarm as an early flag to watch rather than a confirmed storm'
+                    st.caption(
+                        f'Historical resolution of A/B disagreements (4,663 held-out cases, 2017–2026): '
+                        f'Model B was right 81.7% of the time; a solo Model A alarm verified only 16.6% '
+                        f'of the time. Lean toward {leaning}.'
+                    )
 
         st.divider()
 
@@ -1187,7 +1257,10 @@ with tab_live:
         else:
             _model_desc = '2-layer LSTM with attention'
         st.caption(f'Model: {_model_desc} · Trained on NASA OMNI2 1966–2020 · Data: NOAA SWPC')
-    _render_live_body()
+        return {'df': df, 'pred_dst': pred_dst}
+    _live_result = _render_live_body() or {}
+    live_df = _live_result.get('df')
+    live_pred_dst = _live_result.get('pred_dst')
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 2 — STORM REPLAY
@@ -1439,7 +1512,8 @@ with tab_cme_watch:
             'Sorted by soonest predicted arrival.'
         )
         watch_now = pd.Timestamp.now(tz='UTC')
-        pending_cmes, _ = compute_cme_watchlist(watch_now, use_xray=USE_XRAY_CME)
+        with st.spinner('Fetching live CME catalog (CACTus)...'):
+            pending_cmes, _ = compute_cme_watchlist(watch_now, use_xray=USE_XRAY_CME)
 
         if not pending_cmes:
             st.info('No Earth-directed CMEs currently pending arrival.')
@@ -1502,5 +1576,161 @@ with tab_archive:
             'These are the model\'s original predictions at time of archiving, not verified against what actually '
             'happened — cross-check against the Storm Replay tab or records/ logs for ground truth.'
         )
+    except Exception as e:
+        st.exception(e)
+
+# ════════════════════════════════════════════════════════════════════════════════
+# TAB 5 — ALTITUDE IMPACT
+# ════════════════════════════════════════════════════════════════════════════════
+with tab_altitude:
+    try:
+        st.markdown('#### 🌐 Altitude Impact')
+        st.caption(
+            'Where in near-Earth space the current/forecast storm level actually matters, and why. '
+            'The LEO drag numbers are a real physics calculation; the other bands are reference '
+            'domain knowledge, not model output — the two are kept visually separate below.'
+        )
+
+        alt_table = load_altitude_table()
+        if alt_table is None:
+            st.info('Altitude impact table not found (data/altitude_impact_table.json missing).')
+        else:
+            # Use the current live Kp if available, else fall back to the +6h forecast's
+            # expected Kp band — either way this is a real number, not a placeholder.
+            kp_now = None
+            if live_df is not None:
+                try:
+                    kp_now = float(live_df['Kp'].iloc[-1])
+                except Exception:
+                    pass
+            if kp_now is None and live_pred_dst is not None:
+                try:
+                    horizon_dst = float(live_pred_dst[HORIZONS.index(6)]) if 6 in HORIZONS else float(live_pred_dst[-1])
+                    kp_now, _, _ = expected_kp(horizon_dst)
+                except Exception:
+                    pass
+
+            if kp_now is None:
+                st.warning('No current Kp available to drive the altitude calculation.')
+            else:
+                st.markdown(f'**Driving Kp: {kp_now:.1f}** (from live NOAA feed)')
+                ratios = leo_drag_ratios(kp_now, alt_table)
+
+                col1, col2 = st.columns([3, 2])
+                with col1:
+                    st.markdown('##### LEO Satellite Drag — real physics (NRLMSIS)')
+                    fig = go.Figure()
+                    alts = sorted(ratios.keys())
+                    fig.add_trace(go.Bar(
+                        x=[f'{a} km' for a in alts], y=[ratios[a] for a in alts],
+                        marker_color='#028090',
+                        text=[f'{ratios[a]:.2f}×' for a in alts], textposition='outside',
+                    ))
+                    fig.add_hline(y=1.0, line_dash='dash', line_color='#6b7280',
+                                  annotation_text='Kp=1 quiet baseline')
+                    fig.update_layout(
+                        yaxis_title='Density ratio vs. quiet (∝ drag increase)',
+                        template='plotly_dark', height=380, margin=dict(t=20, b=20),
+                    )
+                    st.plotly_chart(fig, width='stretch')
+                    st.caption(
+                        'Density ratio peaks around 800–1200 km at high Kp — matches known '
+                        'thermosphere-heating physics (the mechanism behind the Feb 2022 Starlink '
+                        'de-orbit event, where ~40 satellites were lost to storm-driven drag).'
+                    )
+                with col2:
+                    st.markdown('##### Reference — other altitude bands')
+                    for band in ALTITUDE_BANDS_QUALITATIVE:
+                        st.markdown(
+                            f'<div class="storm-info-card"><b>{band["band"]}</b><br>'
+                            f'<span style="font-size:12px;color:#8b949e;">{band["mechanism"]}</span></div>',
+                            unsafe_allow_html=True,
+                        )
+    except Exception as e:
+        st.exception(e)
+
+# ════════════════════════════════════════════════════════════════════════════════
+# TAB 6 — ABOUT / METHODOLOGY
+# ════════════════════════════════════════════════════════════════════════════════
+with tab_about:
+    try:
+        st.markdown('#### ℹ️ About This System')
+        st.caption(
+            'What each model actually does, how it was trained, and its honest, tested limitations — '
+            'the same rigor documented in this project\'s technical reports, made visible in the app itself.'
+        )
+
+        with st.expander('🔴 Model B — Short-Term Dst Forecaster (+1h / +3h / +6h)', expanded=True):
+            st.markdown(
+                '4 trained variants (LSTM, Stratified Ensemble, Weighted Ensemble, Stratified+Weighted '
+                'Ensemble), 17 features, 24h lookback. Held-out test MAE ranges 2.6–8.0 nT depending on '
+                'variant and horizon. Weighted Ensemble is the best all-around performer, though the '
+                'margin narrows on real extreme storms (see the 25-storm backtest report).'
+            )
+        with st.expander('🟣 Model A — Early Warning Classifier (+6h / +12h / +24h)'):
+            st.markdown(
+                'LSTM classifier, 14 features, deliberately excludes Dst/Kp for genuine early warning. '
+                'AUC 0.897 / 0.837 / 0.730 at +6h/+12h/+24h. A secondary regression variant also runs, '
+                'shown de-emphasized (its own R² is weaker: 0.534 / 0.369 / 0.179).'
+            )
+        with st.expander('🛰️ CME Outlook Model'):
+            st.markdown(
+                '3 × GradientBoosting (classifier + arrival + severity), trained on 3,791 halo/partial-halo '
+                'LASCO CME events. AUC ~0.61 — a real but honest ceiling: neither LASCO nor CACTus captures '
+                'the CME\'s internal magnetic orientation, the dominant driver of whether a storm actually happens.'
+            )
+        with st.expander('🌩️ Main-Phase Intensity & Duration Model'):
+            st.markdown(
+                '2-stage stratified GradientBoosting (severity classifier -> specialist regressors). '
+                'Intensity MAE 10.4 nT, duration MAE 5.1h overall — but rare severe/extreme storms '
+                '(n=6 in test) have much wider, explicitly flagged low-confidence intervals.'
+            )
+        with st.expander('♻️ Recovery-Phase Model'):
+            st.markdown('Single GradientBoostingRegressor. Recovery-duration MAE 8.5h vs. 16.3h naive baseline.')
+
+        st.markdown('##### Known limitations')
+        st.markdown(
+            '- Rare-event sample sizes are small (n=6–27 for severe/extreme storms) — confidence intervals '
+            'for these groups are explicitly flagged low-confidence, not trusted at face value.\n'
+            '- The CME model\'s ~0.61 AUC ceiling is a data limitation (no magnetic-orientation measurement '
+            'exists in the source catalogs), not something more training data would fix.\n'
+            '- Pre-1963 storms cannot be used for Main-Phase training — solar wind/IMF measurements simply '
+            'don\'t exist before the satellite era, confirmed as a hard data wall.\n'
+            '- Several candidate features were tested and rejected after real ablation testing (calibration, '
+            'recurrence features, global TEC, extended windows) — see project documentation for full results.'
+        )
+        st.caption(
+            'Full technical write-ups in the project repository: docs/MODELS_REFERENCE.md, '
+            'docs/BACKTEST_25_STORMS.md, docs/MODEL_AB_DISAGREEMENT.md, docs/ROADMAP.md.'
+        )
+
+        # ── Running production accuracy (Roadmap 3.8 validation harness) ──────────
+        # Distinct from the offline test-set numbers above: this is scored against
+        # real archived predictions as storms actually resolve, updated by running
+        # validate_predictions.py -- not a substitute for the offline numbers, a
+        # running check that production behaves consistently with them over time.
+        st.markdown('##### Running production accuracy')
+        val_path = DATA / 'validation_report.json'
+        if val_path.exists():
+            with open(val_path) as f:
+                val_report = json.load(f)
+            sr = val_report.get('storms')
+            if sr:
+                st.markdown(
+                    f'Scored against **{sr["n"]} archived storms** as of '
+                    f'{val_report["generated_at"][:10]}: intensity MAE '
+                    f'**{sr["intensity_mae_nt"]} nT**, peak-time MAE '
+                    f'**{sr["peak_time_mae_h"]}h**.'
+                )
+                if sr['n'] < 20:
+                    st.caption(
+                        f'Small sample (n={sr["n"]}) — treat as a running check, not yet a '
+                        'statistically reliable production accuracy estimate. Grows automatically '
+                        'as more storms resolve.'
+                    )
+            else:
+                st.caption('No archived storms scored yet — populates automatically as storms resolve.')
+        else:
+            st.caption('Validation report not yet generated — run `validate_predictions.py`.')
     except Exception as e:
         st.exception(e)

@@ -1,6 +1,18 @@
 # Geomagnetic Storm Predictor 🛰
 
-An LSTM-based deep learning system that predicts the **Dst index** (geomagnetic storm intensity) at **+1h, +3h, and +6h** ahead using real-time solar wind data from NASA and NOAA.
+A multi-model space-weather forecasting system covering the **full storm lifecycle** — from CME departure at the Sun to Dst recovery back to quiet — running live against NASA/NOAA data feeds.
+
+**Five independently trained and validated model families:**
+
+| Model | Question it answers | Headline result |
+|---|---|---|
+| **Model B** (4 variants: LSTM / Stratified / Weighted / Stratified+Weighted Ensemble) | What will Dst be at +1h/+3h/+6h? | MAE 2.6–7.0 nT |
+| **Model A** (early-warning classifier) | Storm probability at +6h/+12h/+24h, *without* seeing current Dst/Kp | AUC 0.90 / 0.84 / 0.73 |
+| **CME Outlook** (3× GradientBoosting) | Will this CME cause a storm, when, how severe? | Arrival MAE 13.3h vs 17.2h naive |
+| **Main-Phase** (2-stage stratified GBM) | Once a storm starts: how deep, how long? | Intensity MAE 10.4 nT vs 20.6 naive |
+| **Recovery** (GBM regressor) | When does Dst return to quiet? | MAE 8.5h vs 16.3h naive |
+
+Every number above is a real chronological held-out test result — see `docs/MODELS_REFERENCE.md` and `docs/BACKTEST_25_STORMS.md` (25 real historical storms, G1–G5). Ideas that were tested and *didn't* help are documented too (`docs/ROADMAP.md` § Falsified).
 
 ---
 
@@ -24,10 +36,12 @@ An LSTM-based deep learning system that predicts the **Dst index** (geomagnetic 
 
 ## What It Does
 
-- Trains on 60 years of NASA OMNI2 solar wind data (1966–2026)
-- Predicts Dst at +1h, +3h, +6h using IMF Bz, solar wind speed, density, pressure and derived features
-- Runs live inference against NOAA's real-time solar wind feed
-- Displays forecasts in a Streamlit web dashboard
+- Trains on 60+ years of NASA OMNI2 solar wind data (1963–2026), plus the SOHO/LASCO CME catalog (1996–present)
+- Predicts Dst at +1h/+3h/+6h (Model B), storm probability at +6h/+12h/+24h without Dst/Kp (Model A), CME arrival/severity, main-phase depth/duration, and recovery time
+- Runs live inference against NOAA's real-time solar wind feed and the CACTus real-time CME catalog
+- Streamlit dashboard with 6 tabs: **Live Dashboard** (unified threat board + all forecasts), **Storm Replay** (hour-by-hour animation of 8 historical storms), **CME Watch** (every tracked CME, scored), **Archive** (resolved storms, auto-populated), **Altitude Impact** (NRLMSIS-based satellite-drag calculation by orbit altitude), **About** (methodology + running production accuracy)
+- `validate_predictions.py` scores archived predictions against real outcomes — the app reports its own live track record, not just offline test numbers
+- Optional alert delivery: set `ALERT_WEBHOOK_URL` (Slack-compatible webhook) and `predict_and_store.py` posts alerts when any model crosses its storm threshold
 
 ---
 
